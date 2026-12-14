@@ -64,4 +64,29 @@ samples_single = mlmc_sample(levels[3:3], qoi_functions, [1000], () -> randn())
 est3 = mlmc_estimate_from_samples(samples_single)
 println("  Single-level: E[X] ≈ $(round(est3[1], digits=3)), E[X²] ≈ $(round(est3[2], digits=3))")
 
+# --- Test 4: adaptive cost estimation with missing entries ---
+println("\n=== Test 4: adaptive cost estimation with missing entries ===")
+levels_cost = [
+    p -> (p + 0.1 * randn(), 0.5 + abs(p)),
+    p -> (p + 0.01 * randn(), 0.25 + abs(p)),
+]
+qoi_functions = [identity]
+draw_parameters_level(disc) = disc * randn()
+cost_per_level = [missing, missing]
+
+est, counts = mlmc_estimate_adaptive(
+    levels_cost,
+    qoi_functions,
+    draw_parameters_level,
+    cost_per_level,
+    0.5;
+    initial_samples = 5
+)
+
+@assert length(est) == 1
+@assert length(counts) == 2
+@assert all(!ismissing, cost_per_level)
+@assert all(c -> c > 0.0, cost_per_level)
+println("  Adaptive costs resolved: $(cost_per_level)")
+
 println("\nAll sample storage tests passed!")
