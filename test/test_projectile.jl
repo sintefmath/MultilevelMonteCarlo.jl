@@ -219,9 +219,9 @@ println("MLMC estimates: distance = ", mlmc_result[1], ", max height = ", mlmc_r
 mlmc_adaptive_result, adaptive_counts = mlmc_estimate_adaptive(
     levels,
     qoi_functions,
-    () -> rand(parameters_uncertain),
-    cost_per_level,
-    tolerance;
+    () -> rand(parameters_uncertain);
+    cost_per_level = cost_per_level,
+    tolerance = tolerance,
     initial_samples = 100,
 )
 println("Adaptive MLMC estimates: distance = ", mlmc_adaptive_result[1],
@@ -232,9 +232,9 @@ println("Adaptive MLMC estimates: distance = ", mlmc_adaptive_result[1],
 mlmc_adaptive_dist, _ = mlmc_estimate_adaptive(
     levels,
     qoi_functions,
-    () -> rand(parameters_uncertain),
-    cost_per_level,
-    tolerance;
+    () -> rand(parameters_uncertain);
+    cost_per_level = cost_per_level,
+    tolerance = tolerance,
     variance_qoi = output -> maximum(output[2])^2,
     initial_samples = 100,
 )
