@@ -389,8 +389,12 @@ so new batches are merged without reprocessing earlier data.
 - `warm_start = nothing`: An [`MLMCWarmStart`](@ref) with statistics of the levels
     from earlier samples, typically [`mlmc_warm_start`](@ref) of a level probe.
     Its QoI and variance accumulators and level costs (when `cost_per_level` is
-    `missing`) start the run, and only levels with fewer than 2 samples get
-    warm-up samples (up to 2), so `initial_samples` is not used.
+    `missing`) start the run, and only levels with fewer than `min_samples`
+    samples get warm-up samples, so `initial_samples` is not used.
+- `min_samples::Int = 2`: With `warm_start`, the number of samples every level
+    has before the first allocation; levels with fewer are topped up in the
+    warm-up. Raise it when the warm start has few samples per level, since the
+    allocation trusts the variances it gives.
 
 # Returns
 `(estimates, samples_per_level)` where `estimates::Vector{Float64}` has length
@@ -410,6 +414,7 @@ function mlmc_estimate_adaptive(
     iteration_cost_limit::Union{Real, Missing} = 1,
     info_level::Int = 1,
     warm_start = nothing,
+    min_samples::Int = 2,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -423,6 +428,7 @@ function mlmc_estimate_adaptive(
     end
     @assert initial_samples >= 2 "Need at least 2 initial samples to estimate variance"
     @assert info_level >= 0 "info_level must be non-negative"
+    @assert min_samples >= 2 "Need at least 2 samples per level to estimate variance"
 
     if ismissing(cost_per_level)
         cost_per_level = ones(Float64, n_levels)
@@ -465,7 +471,7 @@ function mlmc_estimate_adaptive(
                 get_count(cost_accs[lvl]) > 0 && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
             end
         end
-        warmup_counts = [max(0, 2 - get_count(accs[lvl][k])) for lvl in 1:n_levels]
+        warmup_counts = [max(0, min_samples - get_count(accs[lvl][k])) for lvl in 1:n_levels]
         info_level > 0 && @info "MLMC warm start from $(join(warm_start.names, " → ")) with $([get_count(a[k]) for a in accs]) samples"
     end
 

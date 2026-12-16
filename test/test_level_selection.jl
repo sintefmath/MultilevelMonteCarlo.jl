@@ -117,6 +117,14 @@ end
         info_level = 0, iteration_cost_limit = 1000)
     @test all(n .>= 6)
     @test isapprox(est[1], sum(probe2.values[3][s][1] for s in 1:18) / 18; atol = 0.5)
+    # min_samples tops the warm-started levels up before the first allocation
+    calls_min = copy(calls)
+    est, n = mlmc_estimate_adaptive(levels, qois, draw; warm_start = warm, min_samples = 9, tolerance = 1e6,
+        info_level = 0)
+    @test n == [9, 9, 9]
+    @test calls["fine"] - calls_min["fine"] == 3
+    @test calls["h=1/2"] - calls_min["h=1/2"] == 3 + 3
+    @test_throws AssertionError mlmc_estimate_adaptive(levels, qois, draw; warm_start = warm, min_samples = 1, info_level = 0)
     # Without warm start the warm-up evaluates every level initial_samples times
     calls_cold = copy(calls)
     mlmc_estimate_adaptive(levels, qois, draw; initial_samples = 3, tolerance = 10.0, info_level = 0)
