@@ -16,6 +16,8 @@ Fields:
 - `levels`: the level functions (`nothing` for candidates that could not be built).
 - `values[i][s]`: QoI values of candidate `i` on sample `s`.
 - `costs[i][s]`: cost of candidate `i` on sample `s`.
+- `outputs[i][s]`: output of candidate `i` on sample `s` (empty unless the probe
+  keeps outputs), used for a `variance_qoi` in [`mlmc_warm_start`](@ref).
 - `status[i]`: `:active` (still sampled), `:discarded` (dropped because it is in
   no competitive hierarchy; its first samples are kept) or `:infeasible`
   (construction or evaluation failed, or a QoI was not finite).
@@ -29,6 +31,8 @@ mutable struct LevelProbe
     qoi_functions::Vector{Function}
     values::Vector{Vector{Vector{Float64}}}
     costs::Vector{Vector{Float64}}
+    outputs::Vector{Vector{Any}}
+    keep_outputs::Bool
     status::Vector{Symbol}
     messages::Vector{String}
     params::Vector{Any}
@@ -71,6 +75,22 @@ sampling, for example after reactivating discarded levels with
 [`activate_levels!`](@ref).
 
 `max_levels`, `ordering` and `objective` are passed to `rank_hierarchies`.
+
+With `keep_outputs = true` the level outputs are stored as well as the QoI
+values, so that [`mlmc_warm_start`](@ref) can evaluate any `variance_qoi`.
+With `cache = path` the probe is saved to `path` after every batch, and a probe
+already saved there is loaded and continued (up to `max_samples`) instead of
+started again; the constructors must have the same names.
+
+# Workflow
+1. `probe = probe_levels(setup, constructors, qoi_functions, draw_parameters; cache = path)`
+2. Inspect `probe` (printed table) or `rank_hierarchies(probe)`; adjust with
+   `hierarchy_statistics(probe, names)`, `activate_levels!` + `probe_levels!`.
+3. `names, levels = best_hierarchy(probe)` (or your own `names`, with
+   `hierarchy_levels(probe, names)`).
+4. `warm = mlmc_warm_start(probe, names; variance_qoi)` and
+   `mlmc_estimate_adaptive(levels, qoi_functions, draw_parameters; warm_start = warm, variance_qoi, ...)`:
+   the probe samples, split among the levels, replace the warm-up.
 """
 function probe_levels(
     setup,
@@ -80,10 +100,17 @@ function probe_levels(
     fine = nothing,
     initial_samples::Int = 8,
     info_level::Int = 1,
+    keep_outputs::Bool = true,
+    cache::Union{Nothing, AbstractString} = nothing,
     kwargs...,
 )
     pairs_ = _constructor_pairs(constructors)
     names = first.(pairs_)
+    if !isnothing(cache) && isfile(cache)
+        probe = load_probe(cache; setup, constructors, qoi_functions)
+        info_level > 0 && @info "Level probe: continuing the cached probe in $cache ($(length(probe.params)) samples)"
+        return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
+    end
     n = length(names)
     fine_index = isnothing(fine) ? n : findfirst(==(string(fine)), names)
     isnothing(fine_index) && throw(ArgumentError("fine level $fine is not among the constructors"))
@@ -107,8 +134,9 @@ function probe_levels(
     end
     isnothing(levels[fine_index]) && throw(ArgumentError("the fine level is not available for this setup"))
     probe = LevelProbe(names, levels, fine_index, collect(qoi_functions),
-        [Vector{Float64}[] for _ in 1:n], [Float64[] for _ in 1:n], status, messages, Any[])
-    return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, kwargs...)
+        [Vector{Float64}[] for _ in 1:n], [Float64[] for _ in 1:n], [Any[] for _ in 1:n], keep_outputs,
+        status, messages, Any[])
+    return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
 end
 
 """
@@ -131,6 +159,7 @@ function probe_levels!(
     objective = :worst,
     prune_factor = n -> 1 + 2sqrt(2 / max(n - 1, 1)),
     info_level::Int = 1,
+    cache::Union{Nothing, AbstractString} = nothing,
 )
     # Catch up reactivated candidates on the existing samples
     for i in eachindex(probe.names)
@@ -154,6 +183,7 @@ function probe_levels!(
             end
         end
         ns = length(probe.params)
+        isnothing(cache) || save_probe(cache, probe)
         ranking = rank_hierarchies(probe; max_levels, ordering, objective)
         isempty(ranking) && break
         best = ranking[1]
@@ -177,6 +207,7 @@ function probe_levels!(
         issubset(active, best.levels) && break
         next = min(batch_size, max_samples - ns)
     end
+    isnothing(cache) || save_probe(cache, probe)
     info_level > 0 && show(stdout, MIME"text/plain"(), probe)
     return probe
 end
@@ -195,6 +226,7 @@ function _evaluate!(probe::LevelProbe, i, params)
         all(isfinite, q) || error("non-finite QoI values $q")
         push!(probe.values[i], q)
         push!(probe.costs[i], cost)
+        probe.keep_outputs && push!(probe.outputs[i], out)
         return true
     catch err
         err isa InterruptException && rethrow()
@@ -227,6 +259,14 @@ function _level_index(probe::LevelProbe, name)
     return i
 end
 
+# Candidate indices of a hierarchy, with the reference level appended if needed
+function _hierarchy_indices(probe::LevelProbe, names)
+    idx = [_level_index(probe, h) for h in names]
+    (isempty(idx) || idx[end] != probe.fine) && push!(idx, probe.fine)
+    allunique(idx) || throw(ArgumentError("a level appears twice in $(probe.names[idx])"))
+    return idx
+end
+
 mean_cost(probe::LevelProbe, i) = sum(probe.costs[i]) / length(probe.costs[i])
 
 _var(x) = length(x) < 2 ? 0.0 : (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
@@ -254,12 +294,10 @@ Returns a named tuple with
   vector. QoIs without variance on the reference level are left out.
 """
 function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst)
-    idx = [_level_index(probe, h) for h in hierarchy]
-    (isempty(idx) || idx[end] != probe.fine) && push!(idx, probe.fine)
-    allunique(idx) || throw(ArgumentError("a level appears twice in $(probe.names[idx])"))
+    idx = _hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     ns = minimum(i -> length(probe.values[i]), idx)
-    nq = length(probe.qoi_functions)
+    nq = length(probe.values[probe.fine][1])
     Q(i, j) = [probe.values[i][s][j] for s in 1:ns]
     c = [sum(probe.costs[i][1:ns]) / ns for i in idx]
     costs = [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
@@ -341,11 +379,153 @@ Keyword arguments are passed to [`rank_hierarchies`](@ref).
 """
 function best_hierarchy(probe::LevelProbe; kwargs...)
     best = first(rank_hierarchies(probe; kwargs...))
-    return best.names, Function[probe.levels[i] for i in best.levels]
+    return best.names, hierarchy_levels(probe, best.names)
+end
+
+"""
+    hierarchy_levels(probe, names) -> Vector{Function}
+
+Level functions of the candidates `names` (the reference level is appended if
+it is not the last).
+"""
+function hierarchy_levels(probe::LevelProbe, names)
+    idx = _hierarchy_indices(probe, names)
+    any(i -> !(probe.levels[i] isa Function), idx) &&
+        throw(ArgumentError("level functions missing; load the probe with its setup and constructors"))
+    return Function[probe.levels[i] for i in idx]
+end
+
+"""
+    save_probe(path, probe)
+
+Save the data of a [`LevelProbe`](@ref) (names, status, QoI values, costs,
+outputs and parameter samples) with `Serialization`. The level and QoI
+functions are not saved; [`load_probe`](@ref) rebuilds them.
+"""
+function save_probe(path::AbstractString, probe::LevelProbe)
+    data = (names = probe.names, fine = probe.fine, values = probe.values, costs = probe.costs,
+        outputs = probe.outputs, keep_outputs = probe.keep_outputs, status = probe.status,
+        messages = probe.messages, params = probe.params)
+    mkpath(dirname(abspath(path)))
+    tmp = path * ".tmp"
+    Serialization.serialize(tmp, data)
+    mv(tmp, path; force = true)
+    return path
+end
+
+"""
+    load_probe(path; setup = nothing, constructors = nothing, qoi_functions = Function[])
+
+Load a probe saved with [`save_probe`](@ref). With `setup` and `constructors`
+(the same names as when the probe was made) the level functions of the
+candidates that are not infeasible are built again, so the probe can be
+continued with [`probe_levels!`](@ref) and its levels used for MLMC. Without
+them the probe holds only data: enough for ranking, statistics and
+[`mlmc_warm_start`](@ref).
+"""
+function load_probe(path::AbstractString; setup = nothing, constructors = nothing, qoi_functions = Function[])
+    d = Serialization.deserialize(path)
+    levels = Any[nothing for _ in d.names]
+    if !isnothing(constructors)
+        cpairs = _constructor_pairs(constructors)
+        first.(cpairs) == d.names || throw(ArgumentError(
+            "the cached probe in $path has levels $(d.names), the constructors $(first.(cpairs)); delete the cache or use the same constructors"))
+        for (i, (_, c)) in enumerate(cpairs)
+            d.status[i] == :infeasible && continue
+            levels[i] = c(setup)
+        end
+    end
+    return LevelProbe(d.names, levels, d.fine, collect(qoi_functions), d.values, d.costs, d.outputs,
+        d.keep_outputs, d.status, d.messages, d.params)
+end
+
+"""
+    MLMCWarmStart
+
+Statistics of the MLMC levels from earlier samples, for the `warm_start`
+keyword of [`mlmc_estimate_adaptive`](@ref): per level the accumulators of the
+QoIs (level 1) or QoI corrections (levels 2+) followed by that of the
+`variance_qoi`, and the accumulator of the level cost (both levels of a pair).
+"""
+struct MLMCWarmStart
+    names::Vector{String}
+    accs::Vector{Vector{OnlineAccumulator}}
+    costs::Vector{OnlineAccumulator}
+end
+
+"""
+    mlmc_warm_start(probe, names; variance_qoi = nothing, split = :equal) -> MLMCWarmStart
+
+Turn the probe samples into the starting statistics of an MLMC run on the
+hierarchy `names` (the reference level is appended if it is not the last).
+
+In the probe every level was evaluated on the same samples, but the levels of
+an MLMC estimator need independent samples. The common samples are therefore
+split among the levels: sample `s` is used only for the level it is assigned
+to (the QoIs of the coarsest level, or the corrections between a level and the
+one below). With `split = :equal` the samples are dealt out in turn; with
+`split = :optimal` in proportion to the optimal MLMC allocation `√(V_l / C_l)`
+of the `variance_qoi` estimated from all probe samples, with at least 2 per
+level. The costs use all the samples, since they need no independence.
+
+`variance_qoi` is a function of the level output, as in
+[`mlmc_estimate_adaptive`](@ref), and needs a probe that kept its outputs; the
+default is the sum of the squared QoIs.
+"""
+function mlmc_warm_start(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal)
+    idx = _hierarchy_indices(probe, names)
+    any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
+    L = length(idx)
+    ns = minimum(i -> length(probe.values[i]), idx)
+    ns >= 2L || throw(ArgumentError("need at least $(2L) common samples for $L levels, the probe has $ns"))
+    vq = if isnothing(variance_qoi)
+        (i, s) -> sum(abs2, probe.values[i][s])
+    else
+        all(i -> length(probe.outputs[i]) >= ns, idx) ||
+            throw(ArgumentError("variance_qoi needs the level outputs; probe with keep_outputs = true"))
+        (i, s) -> Float64(variance_qoi(probe.outputs[i][s]))
+    end
+    nq = length(probe.values[probe.fine][1])
+    contribution(l, s, j) = l == 1 ? probe.values[idx[1]][s][j] : probe.values[idx[l]][s][j] - probe.values[idx[l - 1]][s][j]
+    vcontribution(l, s) = l == 1 ? vq(idx[1], s) : vq(idx[l], s) - vq(idx[l - 1], s)
+    pair_cost(l, s) = probe.costs[idx[l]][s] + (l == 1 ? 0.0 : probe.costs[idx[l - 1]][s])
+
+    assign = if split === :equal
+        [mod1(s, L) for s in 1:ns]
+    elseif split === :optimal
+        V = [_var([vcontribution(l, s) for s in 1:ns]) for l in 1:L]
+        C = [sum(pair_cost(l, s) for s in 1:ns) / ns for l in 1:L]
+        w = sqrt.(max.(V, eps()) ./ C)
+        n = fill(2, L)
+        extra = ns - 2L
+        share = w ./ sum(w) .* extra
+        n .+= floor.(Int, share)
+        rest = ns - sum(n)
+        for l in sortperm(share .- floor.(share), rev = true)[1:rest]
+            n[l] += 1
+        end
+        reduce(vcat, [fill(l, n[l]) for l in 1:L])
+    else
+        throw(ArgumentError("split must be :equal or :optimal"))
+    end
+
+    accs = [[OnlineAccumulator() for _ in 1:(nq + 1)] for _ in 1:L]
+    costs = [OnlineAccumulator() for _ in 1:L]
+    for s in 1:ns
+        l = assign[s]
+        for j in 1:nq
+            update!(accs[l][j], contribution(l, s, j))
+        end
+        update!(accs[l][nq + 1], vcontribution(l, s))
+        for k in 1:L
+            update!(costs[k], pair_cost(k, s))
+        end
+    end
+    return MLMCWarmStart(probe.names[idx], accs, costs)
 end
 
 function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, objective = :worst)
-    nq = length(probe.qoi_functions)
+    nq = isempty(probe.values[probe.fine]) ? 0 : length(probe.values[probe.fine][1])
     println(io, "LevelProbe: $(length(probe.names)) candidate levels, $(length(probe.params)) samples, $nq QoIs, reference $(probe.names[probe.fine])")
     rows = Matrix{Any}(undef, length(probe.names), 5)
     for i in eachindex(probe.names)

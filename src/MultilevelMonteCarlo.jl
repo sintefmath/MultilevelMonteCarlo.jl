@@ -1,6 +1,7 @@
 module MultilevelMonteCarlo
 
 using Statistics: std, mean
+import Serialization
 
 include("utils.jl")
 include("mlmc.jl")
@@ -21,6 +22,7 @@ export variance_per_level, optimal_samples_per_level,
        estimate_cdf_multivariate_mlmc_kernel_density,
        ml_bootstrap_resample_multivariate, multivariate_rank_histogram,
        LevelProbe, probe_levels, probe_levels!, activate_levels!,
-       hierarchy_statistics, rank_hierarchies, best_hierarchy
+       hierarchy_statistics, rank_hierarchies, best_hierarchy, hierarchy_levels,
+       save_probe, load_probe, MLMCWarmStart, mlmc_warm_start
 
 end

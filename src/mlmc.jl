@@ -386,6 +386,11 @@ so new batches are merged without reprocessing earlier data.
 - `max_iterations::Int = 20`: Safety limit on refinement iterations.
 - `info_level::Int = 1`: Print MLMC progress summaries when `> 0`, including
     warmup and per-iteration statistics.
+- `warm_start = nothing`: An [`MLMCWarmStart`](@ref) with statistics of the levels
+    from earlier samples, typically [`mlmc_warm_start`](@ref) of a level probe.
+    Its QoI and variance accumulators and level costs (when `cost_per_level` is
+    `missing`) start the run, and only levels with fewer than 2 samples get
+    warm-up samples (up to 2), so `initial_samples` is not used.
 
 # Returns
 `(estimates, samples_per_level)` where `estimates::Vector{Float64}` has length
@@ -404,6 +409,7 @@ function mlmc_estimate_adaptive(
     max_iterations::Int = 20,
     iteration_cost_limit::Union{Real, Missing} = 1,
     info_level::Int = 1,
+    warm_start = nothing,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -448,6 +454,20 @@ function mlmc_estimate_adaptive(
     if estimate_cost
         cost_accs = [OnlineAccumulator() for _ in 1:n_levels]
     end
+    warmup_counts = fill(initial_samples, n_levels)
+    if !isnothing(warm_start)
+        @assert length(warm_start.accs) == n_levels "warm_start has $(length(warm_start.accs)) levels, expected $n_levels"
+        @assert all(a -> length(a) == k, warm_start.accs) "warm_start has a different number of QoIs"
+        accs = deepcopy(warm_start.accs)
+        if estimate_cost
+            cost_accs = deepcopy(warm_start.costs)
+            for lvl in 1:n_levels
+                get_count(cost_accs[lvl]) > 0 && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
+            end
+        end
+        warmup_counts = [max(0, 2 - get_count(accs[lvl][k])) for lvl in 1:n_levels]
+        info_level > 0 && @info "MLMC warm start from $(join(warm_start.names, " → ")) with $([get_count(a[k]) for a in accs]) samples"
+    end
 
     # Sample body for a given level (zero-allocation inner loop)
     function _sample_body(lvl)
@@ -483,17 +503,17 @@ function mlmc_estimate_adaptive(
 
     # Warmup samples
     if info_level > 0
-        warmup_plan = fill(initial_samples, n_levels)
-        mlmc_print_iteration_start("Warmup", warmup_plan, warmup_plan)
+        mlmc_print_iteration_start("Warmup", warmup_counts, warmup_counts)
     end
     for lvl in 1:n_levels
-        info_level > 1 && @info "\tLevel $lvl: drawing $(initial_samples) samples"
-        accumulate_vector_samples!(_sample_body(lvl), accs[lvl], initial_samples; parallel)
+        warmup_counts[lvl] > 0 || continue
+        info_level > 1 && @info "\tLevel $lvl: drawing $(warmup_counts[lvl]) samples"
+        accumulate_vector_samples!(_sample_body(lvl), accs[lvl], warmup_counts[lvl]; parallel)
         if estimate_cost
             cost_per_level[lvl] = get_mean(cost_accs[lvl])
         end
     end
-    current_counts = fill(initial_samples, n_levels)
+    current_counts = [get_count(accs[lvl][k]) for lvl in 1:n_levels]
 
     warmup_estimate = [sum(get_mean(accs[lvl][j]) for lvl in 1:n_levels) for j in 1:n_qois]
     qoi_after_warmup = n_qois == 1 ? abs(warmup_estimate[1]) : sqrt(sum(abs2, warmup_estimate))
