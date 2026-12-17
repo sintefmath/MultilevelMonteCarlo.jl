@@ -63,6 +63,29 @@ level_h(h) = setup -> (p -> ([model(p, h), 2model(p, h)^2], h^-2))
         qois, draw; fine = :fine, max_samples = 8, info_level = 0)
     @test p2.names[p2.fine] == "fine"
     @test_throws ArgumentError probe_levels(nothing, ["a" => level_h(1)], qois, draw; fine = :b)
+
+    # A candidate as dear as the reference is discarded after two samples, within the first batch
+    calls = Ref(0)
+    dear = setup -> (p -> (calls[] += 1; ([model(p, 1 / 16), 2model(p, 1 / 16)^2], 1.5 * 16^2)))
+    p3 = probe_levels(nothing, ["h=1/2" => level_h(1 / 2), "dear" => dear, "fine" => level_h(1 / 16)],
+        qois, draw; initial_samples = 8, max_samples = 8, info_level = 0)
+    @test p3.status[2] == :discarded
+    @test calls[] == 2
+    @test occursin("1.5", p3.messages[2])
+    p4 = probe_levels(nothing, ["h=1/2" => level_h(1 / 2), "dear" => dear, "fine" => level_h(1 / 16)],
+        qois, draw; initial_samples = 8, max_samples = 8, max_cost_ratio = Inf, info_level = 0)
+    @test p4.status[2] == :active
+
+    # The probe stops once the best hierarchy is unchanged over stable_batches batches
+    # (max_levels = 2 so that it does not stop because every level is in the best hierarchy)
+    lv = ["h=1/2" => level_h(1 / 2), "h=1/4" => level_h(1 / 4), "h=1/8" => level_h(1 / 8), "fine" => level_h(1 / 16)]
+    p5 = probe_levels(nothing, lv, qois, draw; initial_samples = 16, batch_size = 8, max_samples = 400,
+        prune_factor = Inf, max_levels = 2, info_level = 0)
+    @test 24 <= length(p5.params) < 400
+    p6 = probe_levels(nothing, lv, qois, draw; initial_samples = 16, batch_size = 8, max_samples = 64,
+        prune_factor = Inf, max_levels = 2, stable_batches = nothing, info_level = 0)
+    @test length(p6.params) == 64
+    @test_throws ArgumentError probe_levels(nothing, lv, qois, draw; stable_batches = 0, info_level = 0)
 end
 
 @testset "Probe caching and MLMC warm start" begin

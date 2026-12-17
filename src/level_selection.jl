@@ -46,7 +46,8 @@ _constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
     probe_levels(setup, constructors, qoi_functions, draw_parameters;
                  fine = last constructor, initial_samples = 8, batch_size = initial_samples,
                  max_samples = 32, max_levels = 4, ordering = :cost, objective = :worst,
-                 prune_factor = n -> 1 + 2sqrt(2 / (n - 1)), info_level = 1) -> LevelProbe
+                 prune_factor = n -> 1 + 2sqrt(2 / (n - 1)), max_cost_ratio = 1.0,
+                 stable_batches = 2, info_level = 1) -> LevelProbe
 
 Probe which candidate levels give the cheapest MLMC hierarchy for the reference
 level `fine`.
@@ -66,7 +67,17 @@ sample. After each batch it ranks all hierarchies (see
 hierarchy whose score is within `prune_factor(n)` of the best one, `n` being
 the number of samples so far (the default allows for the sampling error of the
 variances, about `sqrt(2 / (n - 1))` relative). It stops after `max_samples`
-samples, or when every active candidate is part of the best hierarchy.
+samples, when every active candidate is part of the best hierarchy, or when
+the best hierarchy has been the same after `stable_batches` consecutive
+batches (`nothing` to always go on to `max_samples`).
+
+The probe is part of the cost of MLMC, and its most expensive candidates are
+those that cost about as much as the reference level. A candidate whose mean
+cost reaches `max_cost_ratio` times the reference level's, once both have two
+samples, is discarded at once, also within a batch: as a correction level it
+costs more than a reference sample, and as the coarsest level it would need
+about as many samples as plain Monte Carlo. Set `max_cost_ratio = Inf` to keep
+such candidates.
 
 Use [`best_hierarchy`](@ref) for the levels of the best hierarchy,
 [`hierarchy_statistics`](@ref) to score a hierarchy of your own (to discard or
@@ -158,9 +169,12 @@ function probe_levels!(
     ordering::Symbol = :cost,
     objective = :worst,
     prune_factor = n -> 1 + 2sqrt(2 / max(n - 1, 1)),
+    max_cost_ratio::Real = 1.0,
+    stable_batches::Union{Nothing, Int} = 2,
     info_level::Int = 1,
     cache::Union{Nothing, AbstractString} = nothing,
 )
+    isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
     # Catch up reactivated candidates on the existing samples
     for i in eachindex(probe.names)
         probe.status[i] == :active || continue
@@ -168,6 +182,8 @@ function probe_levels!(
             _evaluate!(probe, i, probe.params[s]) || break
         end
     end
+    _discard_costly!(probe, max_cost_ratio, info_level)
+    best_history = Vector{Vector{Int}}()
     next = min(batch, max_samples - length(probe.params))
     while next > 0
         for _ in 1:next
@@ -181,6 +197,7 @@ function probe_levels!(
                     error("fine level failed: $(probe.messages[i])")
                 end
             end
+            _discard_costly!(probe, max_cost_ratio, info_level)
         end
         ns = length(probe.params)
         isnothing(cache) || save_probe(cache, probe)
@@ -205,10 +222,34 @@ function probe_levels!(
         end
         active = findall(==(:active), probe.status)
         issubset(active, best.levels) && break
+        push!(best_history, best.levels)
+        if !isnothing(stable_batches) && length(best_history) >= stable_batches &&
+           all(==(best.levels), best_history[(end - stable_batches + 1):end])
+            info_level > 0 && @info "Level probe: best hierarchy unchanged over $stable_batches batches, stopping"
+            break
+        end
         next = min(batch_size, max_samples - ns)
     end
     isnothing(cache) || save_probe(cache, probe)
     info_level > 0 && show(stdout, MIME"text/plain"(), probe)
+    return probe
+end
+
+# Discard active candidates whose mean cost is at least max_cost_ratio times the
+# reference level's, once both have two samples
+function _discard_costly!(probe::LevelProbe, max_cost_ratio, info_level)
+    isfinite(max_cost_ratio) || return probe
+    length(probe.costs[probe.fine]) >= 2 || return probe
+    c_fine = mean_cost(probe, probe.fine)
+    for i in eachindex(probe.names)
+        (i == probe.fine || probe.status[i] != :active || length(probe.costs[i]) < 2) && continue
+        ratio = mean_cost(probe, i) / c_fine
+        if ratio >= max_cost_ratio
+            probe.status[i] = :discarded
+            probe.messages[i] = "discarded after $(length(probe.costs[i])) samples: costs $(round(ratio, digits = 2))× the reference level"
+            info_level > 0 && @info "Level probe: $(probe.names[i]) $(probe.messages[i])"
+        end
+    end
     return probe
 end
 
