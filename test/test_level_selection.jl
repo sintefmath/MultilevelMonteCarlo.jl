@@ -303,3 +303,53 @@ end
     res = mc_estimate_adaptive(levels[1], qois, draw; warm_start = start, tolerance = 0.1, info_level = 0)
     @test res.names == ["near"] && res.rmse[1] <= 0.105
 end
+
+@testset "Scaled corrections" begin
+    rng = MersenneTwister(6)
+    draw() = randn(rng, 2)
+    # The coarse level reacts twice as strongly as the reference level: strongly
+    # correlated, but Q_f - Q_c varies as much as Q_f. E[Q_f] = 0.
+    qf(p) = sin(p[1]) + p[2]
+    coarse = setup -> (p -> ([2qf(p) + 0.1p[1]^2], 1.0))
+    fine = setup -> (p -> ([qf(p)], 100.0))
+    qois = Function[out -> out[1]]
+    probe = probe_levels(nothing, ["c" => coarse, "fine" => fine], qois, draw; initial_samples = 32,
+        max_samples = 32, prune_factor = Inf, info_level = 0)
+    plain = hierarchy_statistics(probe, ["c", "fine"])
+    scaled = hierarchy_statistics(probe, ["c", "fine"]; scaled = true)
+    @test plain.speedup[1] < 1
+    @test scaled.speedup[1] > 5
+    @test isapprox(scaled.weights[1, 1], 0.5; atol = 0.05)
+    @test scaled.weights[2, 1] == 1
+    @test scaled.variances[2, 1] < 0.1 * plain.variances[2, 1]
+    # Without scaling plain Monte Carlo wins, with scaling the two-level hierarchy
+    @test first(rank_hierarchies(probe)).names == ["fine"]
+    @test first(rank_hierarchies(probe; scaled = true)).names == ["c", "fine"]
+
+    # Weights by regression on stored samples
+    w = regression_weights(probe.store, ["c", "fine"])
+    @test w[1][1] ≈ scaled.weights[1, 1]
+    @test w[2] == [1.0, 1.0]
+
+    # The probe result with scaled corrections, and an MLMC run from it, which keeps the weights
+    start = mlmc_result(probe, ["c", "fine"]; scaled = true)
+    @test start.weights[1][1] ≈ scaled.weights[1, 1]
+    levels = hierarchy_levels(probe, ["c", "fine"])
+    res = mlmc_estimate_adaptive(levels, qois, draw; warm_start = start, tolerance = 0.05, info_level = 0,
+        iteration_cost_limit = 1000)
+    @test res.weights == start.weights
+    @test res.converged
+    @test abs(res.estimates[1]) < 4 * res.rmse[1] + 0.02
+    @test level_variances(res)[2] < 0.1 * hierarchy_statistics(probe, ["fine"]).variances[1, 1]
+    # Its cost beats plain Monte Carlo on the reference level to the same RMSE
+    mc_cost = hierarchy_statistics(probe, ["fine"]).variances[1, 1] / res.rmse[1]^2 * 100
+    @test new_cost(res) < mc_cost / 3
+    # Continuing it with other weights is refused; other levels start from given weights
+    @test_throws ArgumentError mlmc_estimate_adaptive(levels, qois, draw; warm_start = res,
+        weights = [ones(2), ones(2)], info_level = 0)
+    mc = mc_estimate_adaptive(levels[2], qois, draw; warm_start = res, tolerance = 1.0, info_level = 0)
+    @test mc.weights == [[1.0, 1.0]]
+    # MC reuses every fine evaluation: the MLMC's corrections and all probe samples
+    @test mc.samples[1] == nevals(probe, "fine") + (res.samples[2] - start.samples[2])
+    @test mc.samples[1] > res.samples[2]
+end

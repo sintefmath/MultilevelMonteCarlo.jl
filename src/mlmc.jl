@@ -87,6 +87,12 @@ Fields:
 - `store`: the [`SampleStore`](@ref) with the samples and the evaluations of
   the levels on them, or `nothing`; `level_samples[l]` are the samples of
   level `l` in the store.
+- `weights[l][j]`: weight of level `l` for QoI `j` (the variance QoI last).
+  The estimate is `E[Q_top] = w_1 E[Q_1] + Σ_{l≥2} E[w_l Q_l - w_{l-1} Q_{l-1}]`,
+  unbiased for any weights with `w_top = 1`. Plain MLMC has all weights 1;
+  scaled corrections (control variates, as in multifidelity Monte Carlo) use
+  [`regression_weights`](@ref), which make the corrections small when a level
+  is strongly correlated with the one above but has another spread.
 """
 struct MLMCResult
     names::Vector{String}
@@ -102,30 +108,33 @@ struct MLMCResult
     iterations::Int
     store::Union{Nothing, SampleStore}
     level_samples::Vector{Vector{Int}}
+    weights::Vector{Vector{Float64}}
 end
 
 function MLMCResult(names, accs, cost_accs; cost::Real, warm_start_cost::Real = 0.0,
         tolerance::Real = NaN, converged::Bool = false, iterations::Int = 0,
-        store::Union{Nothing, SampleStore} = nothing, level_samples = [Int[] for _ in accs])
+        store::Union{Nothing, SampleStore} = nothing, level_samples = [Int[] for _ in accs],
+        weights = [ones(length(a)) for a in accs])
     L = length(accs)
     nq = length(accs[1]) - 1
     samples = [get_count(accs[l][end]) for l in 1:L]
     estimates = [sum(get_mean(accs[l][j]) for l in 1:L) for j in 1:nq]
     rmse = [sqrt(sum(samples[l] > 0 ? get_variance(accs[l][j]) / samples[l] : 0.0 for l in 1:L)) for j in 1:nq]
     return MLMCResult(collect(String, names), estimates, rmse, samples, accs, cost_accs, Float64(cost),
-        Float64(warm_start_cost), Float64(tolerance), converged, iterations, store, level_samples)
+        Float64(warm_start_cost), Float64(tolerance), converged, iterations, store, level_samples,
+        [collect(Float64, w) for w in weights])
 end
 
 # Accumulators of the hierarchy `names` from the stored samples of each level,
 # and cost accumulators from every stored sample with the evaluations a level needs
-function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing)
+function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing, weights = nothing)
     L = length(names)
     accs = [[OnlineAccumulator() for _ in 1:(n_qois + 1)] for _ in 1:L]
     for l in 1:L, s in level_samples[l]
         for j in 1:n_qois
-            update!(accs[l][j], _contribution(store, names, l, s, j))
+            update!(accs[l][j], _contribution(store, names, l, s, j, weights))
         end
-        update!(accs[l][n_qois + 1], _vq_contribution(store, names, l, s, variance_qoi))
+        update!(accs[l][n_qois + 1], _vq_contribution(store, names, l, s, variance_qoi, weights))
     end
     cost_accs = [OnlineAccumulator() for _ in 1:L]
     for l in 1:L, s in evaluated_samples(store, names[l])
@@ -135,21 +144,23 @@ function _accumulators(store::SampleStore, names, level_samples, n_qois; varianc
 end
 
 """
-    MLMCResult(store, names; split = :equal, variance_qoi = nothing, cost = store_cost(store))
+    MLMCResult(store, names; split = :equal, variance_qoi = nothing, cost = store_cost(store), weights = nothing)
 
 The estimator on the hierarchy `names` that the samples in `store` give, without
 new evaluations (see [`assign_samples`](@ref)). Its cost is that of the whole
-store by default.
+store by default. `weights` are the level weights (default all 1, plain MLMC;
+see [`regression_weights`](@ref)).
 """
 function MLMCResult(store::SampleStore, names; split::Symbol = :equal, variance_qoi = nothing,
-        cost::Real = store_cost(store))
+        cost::Real = store_cost(store), weights = nothing)
     names = collect(String, string.(names))
-    level_samples, _ = assign_samples(store, names; split, variance_qoi)
+    level_samples, _ = assign_samples(store, names; split, variance_qoi, weights)
     first_name = findfirst(n -> !isempty(evaluated_samples(store, n)), names)
     isnothing(first_name) && throw(ArgumentError("no stored evaluations of the levels $names"))
     n_qois = length(store.records[names[first_name]].values[1])
-    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi)
-    return MLMCResult(names, accs, cost_accs; cost, store, level_samples)
+    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights)
+    w = isnothing(weights) ? [ones(n_qois + 1) for _ in names] : weights
+    return MLMCResult(names, accs, cost_accs; cost, store, level_samples, weights = w)
 end
 
 """
@@ -171,7 +182,8 @@ function Base.show(io::IO, ::MIME"text/plain", r::MLMCResult)
              (r.converged ? "converged" : "not converged") * " after $(r.iterations) iterations, tolerance $(round(r.tolerance, sigdigits = 3))"
     kind = L == 1 ? "Monte Carlo" : "$L levels"
     kept = isnothing(r.store) ? "accumulators only" : "$(length(r.store)) stored samples"
-    println(io, "MLMCResult: $kind, $status, $kept")
+    scaled = all(x -> all(==(1), x), r.weights) ? "" : ", scaled corrections"
+    println(io, "MLMCResult: $kind, $status, $kept$scaled")
     C = level_costs(r)
     V = level_variances(r)
     rows = Matrix{Any}(undef, L, 5)
@@ -552,6 +564,12 @@ so new batches are merged without reprocessing earlier data.
     parameters of the samples, which are needed to evaluate other levels on
     them; `keep_outputs = false` the level outputs.
 - `split = :equal`, `complete = true`: see `warm_start`.
+- `weights = nothing`: Level weights for scaled corrections `w_l Q_l - w_{l-1} Q_{l-1}`
+    (`weights[l][j]`, the variance QoI last; see [`MLMCResult`](@ref) and
+    [`regression_weights`](@ref)). Default: those of `warm_start` if it is on the
+    same levels, otherwise all 1 (plain MLMC). The weights of a run cannot change
+    when it is continued on the same levels, since its accumulators hold the
+    weighted corrections.
 - `min_samples::Int = 2`: With `warm_start`, the number of samples every level
     has before the first allocation; levels with fewer are topped up in the
     warm-up. Raise it when the warm start has few samples per level, since the
@@ -584,6 +602,7 @@ function mlmc_estimate_adaptive(
     keep_outputs::Bool = false,
     split::Symbol = :equal,
     complete::Bool = true,
+    weights = nothing,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -636,9 +655,21 @@ function mlmc_estimate_adaptive(
     store = keep_samples ? SampleStore(; keep_params, keep_outputs) : nothing
     level_samples = [Int[] for _ in 1:n_levels]
     completable = Tuple{Int, Int}[]
+    same_levels = !isnothing(warm_start) && names == warm_start.names
+    w = if !isnothing(weights)
+        same_levels && !(collect.(weights) ≈ warm_start.weights) && throw(ArgumentError(
+            "weights differ from those of warm_start on the same levels; its accumulators hold its weighted corrections"))
+        [collect(Float64, x) for x in weights]
+    elseif same_levels
+        warm_start.weights
+    else
+        [ones(k) for _ in 1:n_levels]
+    end
+    @assert length(w) == n_levels && all(x -> length(x) == k, w) "weights must have one vector of length $k (QoIs and variance QoI) per level"
+    @assert all(w[end] .== 1) "the weights of the top level must be 1"
     if !isnothing(warm_start)
         warm_start_cost = warm_start.cost
-        if names == warm_start.names
+        if same_levels
             @assert all(a -> length(a) == k, warm_start.accs) "warm_start has a different number of QoIs"
             accs = deepcopy(warm_start.accs)
             cost_accs = deepcopy(warm_start.cost_accs)
@@ -653,9 +684,9 @@ function mlmc_estimate_adaptive(
                 "warm_start has the levels $(warm_start.names), not $names, and kept no samples to reuse (keep_samples = false)"))
             store = deepcopy(warm_start.store)
             store.keep_outputs = keep_outputs
-            level_samples, completable = assign_samples(store, names; split, variance_qoi)
+            level_samples, completable = assign_samples(store, names; split, variance_qoi, weights = w)
             complete || empty!(completable)
-            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi)
+            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w)
             n_qois_stored = something(findfirst(n -> !isempty(evaluated_samples(store, n)), names), 0)
             n_qois_stored > 0 && @assert length(store.records[names[n_qois_stored]].values[1]) == n_qois "warm_start has a different number of QoIs"
         end
@@ -703,9 +734,9 @@ function mlmc_estimate_adaptive(
                 s = _new_sample(params)
                 q, v, cost = _evaluate_and_record(1, params, s)
                 for j in 1:n_qois
-                    update!(thread_accs[j], q[j])
+                    update!(thread_accs[j], w[1][j] * q[j])
                 end
-                update!(thread_accs[k], v)
+                update!(thread_accs[k], w[1][k] * v)
                 _assign!(1, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost)
@@ -719,9 +750,9 @@ function mlmc_estimate_adaptive(
                 qf, vf, cost_f = _evaluate_and_record(lvl, params, s)
                 qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
                 for j in 1:n_qois
-                    update!(thread_accs[j], qf[j] - qc[j])
+                    update!(thread_accs[j], w[lvl][j] * qf[j] - w[lvl - 1][j] * qc[j])
                 end
-                update!(thread_accs[k], vf - vc)
+                update!(thread_accs[k], w[lvl][k] * vf - w[lvl - 1][k] * vc)
                 _assign!(lvl, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost_f + cost_c)
@@ -738,9 +769,9 @@ function mlmc_estimate_adaptive(
         qf = sample_values(store, names[lvl], s)
         vf = sample_vq(store, names[lvl], s, variance_qoi)
         for j in 1:n_qois
-            update!(accs[lvl][j], qf[j] - qc[j])
+            update!(accs[lvl][j], w[lvl][j] * qf[j] - w[lvl - 1][j] * qc[j])
         end
-        update!(accs[lvl][k], vf - vc)
+        update!(accs[lvl][k], w[lvl][k] * vf - w[lvl - 1][k] * vc)
         push!(level_samples[lvl], s)
         update!(cost_accs[lvl], sample_cost(store, names[lvl], s) + cost_c)
         estimate_cost && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
@@ -856,7 +887,7 @@ function mlmc_estimate_adaptive(
         cost_accs = [OnlineAccumulator(current_counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
     end
     result = MLMCResult(names, accs, cost_accs; cost = warm_start_cost + added, warm_start_cost,
-        tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples)
+        tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples, weights = w)
     if info_level > 0
         println("Completed iterations: $(completed_iterations), converged: $(converged)")
         show(stdout, MIME"text/plain"(), result)

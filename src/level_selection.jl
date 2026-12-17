@@ -56,7 +56,7 @@ _constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
                  fine = last constructor, initial_samples = 8, batch_size = initial_samples,
                  max_samples = 32, max_levels = 4, ordering = :cost, objective = :worst,
                  prune_factor = n -> 1 + 2sqrt(2 / (n - 1)), max_cost_ratio = 1.0,
-                 stable_batches = 2, tolerance = nothing, bias_z = 2, variance_qoi = nothing,
+                 stable_batches = 2, tolerance = nothing, bias_z = 2, scaled = false, variance_qoi = nothing,
                  keep_outputs = true, warm_start = nothing, cache = nothing, info_level = 1) -> LevelProbe
 
 Probe which candidate levels give the cheapest MLMC hierarchy for the reference
@@ -95,8 +95,9 @@ reorder levels of the suggestion), and [`probe_levels!`](@ref) to continue
 sampling, for example after reactivating discarded levels with
 [`activate_levels!`](@ref).
 
-`max_levels`, `ordering`, `objective`, `tolerance` and `bias_z` are passed to
-`rank_hierarchies`. With a `tolerance` (the target RMSE, a number or one per
+`max_levels`, `ordering`, `objective`, `tolerance`, `bias_z` and `scaled` are
+passed to `rank_hierarchies`; with `scaled = true` the hierarchies are scored
+with scaled corrections (see [`hierarchy_statistics`](@ref)). With a `tolerance` (the target RMSE, a number or one per
 QoI) the probe also considers hierarchies that end below the reference level,
 plain Monte Carlo on a coarse level included: a coarse level whose bias against
 the reference level is well below the tolerance can be enough on its own. The
@@ -216,6 +217,7 @@ function probe_levels!(
     stable_batches::Union{Nothing, Int} = 2,
     tolerance = nothing,
     bias_z::Real = 2,
+    scaled::Bool = false,
     info_level::Int = 1,
     cache::Union{Nothing, AbstractString} = nothing,
 )
@@ -250,7 +252,7 @@ function probe_levels!(
         end
         ns = length(probe.samples)
         isnothing(cache) || save_probe(cache, probe)
-        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z)
+        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z, scaled)
         isempty(ranking) && break
         best = ranking[1]
         factor = prune_factor isa Function ? prune_factor(ns) : prune_factor
@@ -368,7 +370,7 @@ function mean_cost(probe::LevelProbe, i)
 end
 
 """
-    hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, bias_z = 2)
+    hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, bias_z = 2, scaled = false)
 
 Statistics of the MLMC hierarchy `hierarchy` (candidate names or indices,
 coarsest first), estimated on the probe samples that all its levels and the
@@ -385,11 +387,18 @@ error of the estimate. Truncated hierarchies need a `tolerance` (a number, or
 one per QoI, `Inf` for QoIs without a target); without one their speed-up is
 `NaN`.
 
+With `scaled = true` the corrections are scaled, `w_l Q_l - w_{l-1} Q_{l-1}`,
+with the [`regression_weights`](@ref) estimated on the same samples (as in
+multifidelity Monte Carlo): a level that is strongly correlated with the
+reference level but reacts more or less strongly to the inputs is then still
+useful, since only `1 - ρ²` of the variance remains in its correction.
+
 Returns a named tuple with
 - `levels`, `names`, `samples`, `top` (index of the top level);
+- `weights[l, j]`: the level weights (all 1 unless `scaled`);
 - `costs[l]`: cost of a sample on level `l` (both levels of the pair for `l > 1`);
 - `variances[l, j]`: variance of QoI `j` on the first level and of its
-  corrections `Q_l - Q_{l-1}` on the others;
+  corrections `Q_l - Q_{l-1}` on the others (weighted if `scaled`);
 - `bias[l, j]`: mean of `Q_l - Q_fine`;
 - `bias_bound[j]`: the bias of the estimator used for the work: 0 if the
   hierarchy ends at the reference level, `|bias[end, j]| + bias_z · se`
@@ -403,7 +412,8 @@ Returns a named tuple with
   standard deviation), `:mean` (geometric mean), or a function of the speed-up
   vector. QoIs without variance on the reference level are left out.
 """
-function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing, bias_z::Real = 2)
+function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing, bias_z::Real = 2,
+        scaled::Bool = false)
     idx = _hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     needed = union(idx, [probe.fine])
@@ -415,8 +425,16 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
     c = [sum(s -> _cost(probe, i, s), S) / ns for i in idx]
     c_fine = sum(s -> _cost(probe, probe.fine, s), S) / ns
     costs = [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
-    variances = zeros(length(idx), nq)
-    bias = zeros(length(idx), nq)
+    L = length(idx)
+    weights = ones(L, nq)
+    if scaled && L > 1
+        rw = regression_weights(probe.store, probe.names[idx], S)
+        for l in 1:L, j in 1:nq
+            weights[l, j] = rw[l][j]
+        end
+    end
+    variances = zeros(L, nq)
+    bias = zeros(L, nq)
     bias_bound = zeros(nq)
     truncated = idx[end] != probe.fine
     tol = isnothing(tolerance) ? fill(NaN, nq) : tolerance isa Real ? fill(Float64(tolerance), nq) : Float64.(tolerance)
@@ -425,7 +443,8 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
         qf = Q(probe.fine, j)
         for (l, i) in enumerate(idx)
             q = Q(i, j)
-            variances[l, j] = l == 1 ? _var(q) : _var(q .- Q(idx[l - 1], j))
+            variances[l, j] = l == 1 ? _var(weights[1, j] .* q) :
+                _var(weights[l, j] .* q .- weights[l - 1, j] .* Q(idx[l - 1], j))
             bias[l, j] = sum(q .- qf) / ns
         end
         if truncated
@@ -447,13 +466,13 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
         objective === :mean ? exp(sum(log, max.(s, eps())) / length(s)) :
         objective isa Function ? objective(speedup) :
         throw(ArgumentError("objective must be :worst, :mean or a function"))
-    return (levels = idx, names = probe.names[idx], samples = ns, top = idx[end], costs = costs,
+    return (levels = idx, names = probe.names[idx], samples = ns, top = idx[end], weights = weights, costs = costs,
         variances = variances, bias = bias, bias_bound = bias_bound, work = work, speedup = speedup, score = score)
 end
 
 """
     rank_hierarchies(probe; max_levels = 4, ordering = :cost, objective = :worst,
-                     include_discarded = false, tolerance = nothing, bias_z = 2)
+                     include_discarded = false, tolerance = nothing, bias_z = 2, scaled = false)
 
 All hierarchies of at most `max_levels` levels built from the active
 candidates (and the discarded ones if `include_discarded`), sorted by
@@ -463,10 +482,10 @@ including plain Monte Carlo on each coarse level), whose bias against the
 reference level then counts in their work. With `ordering = :cost` the levels
 of a hierarchy are ordered by increasing mean cost; with `ordering = :any`
 every ordering is tried. Plain Monte Carlo on the reference level is always
-included.
+included. With `scaled = true` the hierarchies are scored with scaled corrections.
 """
 function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symbol = :cost,
-        objective = :worst, include_discarded::Bool = false, tolerance = nothing, bias_z::Real = 2)
+        objective = :worst, include_discarded::Bool = false, tolerance = nothing, bias_z::Real = 2, scaled::Bool = false)
     ok = include_discarded ? (s -> s != :infeasible) : (s -> s == :active)
     cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && _nevaluated(probe, i) > 0]
     sort!(cand, by = i -> mean_cost(probe, i))
@@ -481,7 +500,7 @@ function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symb
             push!(sequences, seq)
         end
     end
-    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z) for seq in sequences]
+    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z, scaled) for seq in sequences]
     filter!(h -> !isnan(h.score), ranking)
     sort!(ranking, by = h -> -h.score)
     return ranking
@@ -583,7 +602,7 @@ function load_probe(path::AbstractString; setup = nothing, constructors = nothin
 end
 
 """
-    mlmc_result(probe, names; variance_qoi = nothing, split = :equal) -> MLMCResult
+    mlmc_result(probe, names; variance_qoi = nothing, split = :equal, scaled = false) -> MLMCResult
 
 The MLMC estimator on the hierarchy `names` (coarsest first; one level for
 plain Monte Carlo) that the probe samples give, as an [`MLMCResult`](@ref) like
@@ -606,12 +625,18 @@ one below). With `split = :equal` the samples are dealt out in turn; with
 of the `variance_qoi` estimated from all probe samples, with at least 2 per
 level. The costs use all the samples, since they need no independence.
 
+With `scaled = true` the result uses scaled corrections, with
+[`regression_weights`](@ref) estimated from the probe samples that all its
+levels share; a run continued from it keeps them. The weights are estimated on
+the samples the estimator also uses, which biases it by `O(1/n)` for `n` probe
+samples, small next to its statistical error.
+
 `variance_qoi` is a function of the level output, as in
 [`mlmc_estimate_adaptive`](@ref), and needs a probe that kept its outputs;
 without it the variance QoI recorded by the probe is used (its `variance_qoi`,
 or the sum of the squared QoIs).
 """
-function mlmc_result(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal)
+function mlmc_result(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal, scaled::Bool = false)
     idx = _hierarchy_indices(probe, names)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     L = length(idx)
@@ -620,7 +645,9 @@ function mlmc_result(probe::LevelProbe, names; variance_qoi = nothing, split::Sy
     if !isnothing(variance_qoi) && !probe.store.keep_outputs
         throw(ArgumentError("variance_qoi needs the level outputs; probe with keep_outputs = true, or give the probe the variance_qoi"))
     end
-    return MLMCResult(deepcopy(probe.store), probe.names[idx]; split, variance_qoi, cost = probe_cost(probe))
+    S = filter(s -> all(i -> has_evaluation(probe.store, probe.names[i], s), idx), probe.samples)
+    weights = scaled && L > 1 ? regression_weights(probe.store, probe.names[idx], S; variance_qoi) : nothing
+    return MLMCResult(deepcopy(probe.store), probe.names[idx]; split, variance_qoi, cost = probe_cost(probe), weights)
 end
 
 """

@@ -26,6 +26,6 @@ export variance_per_level, optimal_samples_per_level,
        hierarchy_statistics, rank_hierarchies, best_hierarchy, hierarchy_levels,
        save_probe, load_probe, probe_cost, mlmc_result,
        MLMCResult, new_cost, level_costs, level_variances, mc_estimate_adaptive,
-       SampleStore, LevelRecord, assign_samples, store_cost
+       SampleStore, LevelRecord, assign_samples, store_cost, regression_weights
 
 end

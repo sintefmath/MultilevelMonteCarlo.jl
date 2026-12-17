@@ -22,6 +22,7 @@ SampleStore
 LevelRecord
 assign_samples
 store_cost
+regression_weights
 ```
 
 ## Level Selection

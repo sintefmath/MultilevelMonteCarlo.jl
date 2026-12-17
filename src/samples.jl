@@ -102,16 +102,55 @@ store_cost(store::SampleStore) = sum((sum(r.costs; init = 0.0) for r in values(s
 evaluated_samples(store::SampleStore, name) = haskey(store.records, name) ? store.records[name].samples : Int[]
 
 # Contribution of sample s to MLMC level l of the hierarchy `names`: QoI j, the
-# variance QoI and the cost (both levels of a pair)
-_contribution(store, names, l, s, j) = l == 1 ? sample_values(store, names[1], s)[j] :
-    sample_values(store, names[l], s)[j] - sample_values(store, names[l - 1], s)[j]
-_vq_contribution(store, names, l, s, vq) = l == 1 ? sample_vq(store, names[1], s, vq) :
-    sample_vq(store, names[l], s, vq) - sample_vq(store, names[l - 1], s, vq)
+# variance QoI and the cost (both levels of a pair). With level weights `w`
+# (`w[l][j]`, the variance QoI at index n_qois + 1) the contribution is
+# `w[l] Q_l - w[l-1] Q_{l-1}` (see `MLMCResult`); without, `Q_l - Q_{l-1}`.
+_w(w, l, j) = isnothing(w) ? 1.0 : w[l][j]
+_contribution(store, names, l, s, j, w = nothing) = l == 1 ? _w(w, 1, j) * sample_values(store, names[1], s)[j] :
+    _w(w, l, j) * sample_values(store, names[l], s)[j] - _w(w, l - 1, j) * sample_values(store, names[l - 1], s)[j]
+function _vq_contribution(store, names, l, s, vq, w = nothing)
+    k = length(sample_values(store, names[l], s)) + 1
+    return l == 1 ? _w(w, 1, k) * sample_vq(store, names[1], s, vq) :
+           _w(w, l, k) * sample_vq(store, names[l], s, vq) - _w(w, l - 1, k) * sample_vq(store, names[l - 1], s, vq)
+end
 _pair_cost(store, names, l, s) = sample_cost(store, names[l], s) + (l == 1 ? 0.0 : sample_cost(store, names[l - 1], s))
 _serves(store, names, l, s) = has_evaluation(store, names[l], s) && (l == 1 || has_evaluation(store, names[l - 1], s))
 
 """
-    assign_samples(store, names; split = :equal, variance_qoi = nothing, exclude = ())
+    regression_weights(store, names, samples = all shared samples; variance_qoi = nothing)
+
+Level weights for scaled corrections on the hierarchy `names`, estimated from
+the stored `samples` on which all its levels were evaluated: for QoI `j` (and
+the variance QoI, last) the weight of level `l` is the regression coefficient
+of the top level on it, `w_l = cov(Q_top, Q_l) / var(Q_l)`, and `w_top = 1`.
+`w_l Q_l` is then the best linear prediction of `Q_top` from `Q_l`, and the
+correction `Q_l - w_{l-1} Q_{l-1}` of a two-level pair has the variance
+`(1 - ρ²) var(Q_l)` instead of `var(Q_l - Q_{l-1})`. These are the coefficients of
+multifidelity Monte Carlo (Peherstorfer, Willcox and Gunzburger 2016).
+"""
+function regression_weights(store::SampleStore, names, samples = nothing; variance_qoi = nothing)
+    L = length(names)
+    S = isnothing(samples) ? [s for s in 1:length(store) if all(n -> has_evaluation(store, n, s), names)] : collect(samples)
+    length(S) >= 2 || throw(ArgumentError("need at least 2 samples with all of $names to estimate the weights"))
+    nq = length(sample_values(store, names[L], S[1]))
+    val(l, s, j) = j <= nq ? sample_values(store, names[l], s)[j] : sample_vq(store, names[l], s, variance_qoi)
+    w = [ones(nq + 1) for _ in 1:L]
+    for j in 1:(nq + 1)
+        top = [val(L, s, j) for s in S]
+        for l in 1:(L - 1)
+            q = [val(l, s, j) for s in S]
+            v = _var(q)
+            w[l][j] = v > 0 ? _cov(q, top) / v : 0.0
+        end
+    end
+    return w
+end
+
+_cov(x, y) = length(x) < 2 ? 0.0 : (mx = sum(x) / length(x); my = sum(y) / length(y);
+    sum((x .- mx) .* (y .- my)) / (length(x) - 1))
+
+"""
+    assign_samples(store, names; split = :equal, variance_qoi = nothing, exclude = (), weights = nothing)
         -> (level_samples, completable)
 
 Assign the stored samples to the levels of the hierarchy `names` (coarsest
@@ -128,7 +167,8 @@ evaluation of `names[l]` (`l > 1`, the highest such): evaluating `names[l - 1]`
 on them would make them samples of level `l`, e.g. Monte Carlo samples of the
 fine level. Samples in `exclude` are left out.
 """
-function assign_samples(store::SampleStore, names; split::Symbol = :equal, variance_qoi = nothing, exclude = ())
+function assign_samples(store::SampleStore, names; split::Symbol = :equal, variance_qoi = nothing, exclude = (),
+        weights = nothing)
     L = length(names)
     level_samples = [Int[] for _ in 1:L]
     multi = Tuple{Int, Vector{Int}}[]
@@ -157,7 +197,7 @@ function assign_samples(store::SampleStore, names; split::Symbol = :equal, varia
         C = zeros(L)
         for l in levels
             ss = [s for (s, o) in multi if l in o]
-            V[l] = _var([_vq_contribution(store, names, l, s, variance_qoi) for s in ss])
+            V[l] = _var([_vq_contribution(store, names, l, s, variance_qoi, weights) for s in ss])
             C[l] = sum(_pair_cost(store, names, l, s) for s in ss) / length(ss)
         end
         w = zeros(L)
