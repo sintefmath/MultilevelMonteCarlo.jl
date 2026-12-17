@@ -353,3 +353,89 @@ end
     @test mc.samples[1] == nevals(probe, "fine") + (res.samples[2] - start.samples[2])
     @test mc.samples[1] > res.samples[2]
 end
+
+@testset "Nested samples" begin
+    # Sample sets: every sample enters each level up to the first one it lacks
+    store = SampleStore()
+    for s in 1:3
+        MultilevelMonteCarlo.add_sample!(store, (seed = s,))
+    end
+    MultilevelMonteCarlo.record!(store, "c", 1, [1.0], 1.0, 1.0)
+    MultilevelMonteCarlo.record!(store, "f", 1, [2.0], 4.0, 10.0)
+    MultilevelMonteCarlo.record!(store, "c", 2, [1.5], 2.25, 1.0)
+    MultilevelMonteCarlo.record!(store, "f", 3, [3.0], 9.0, 10.0)
+    level_samples, completable = nested_samples(store, ["c", "f"])
+    @test level_samples == [[1, 2], [1]]
+    @test completable == [(3, 2)]
+
+    rng = MersenneTwister(7)
+    draw() = randn(rng, 2)
+    qf(p) = sin(p[1]) + p[2]
+    coarse = setup -> (p -> ([2qf(p) + 0.1p[1]^2], 1.0))
+    fine = setup -> (p -> ([qf(p)], 100.0))
+    qois = Function[out -> out[1]]
+    probe = probe_levels(nothing, ["c" => coarse, "fine" => fine], qois, draw; initial_samples = 32,
+        max_samples = 32, prune_factor = Inf, info_level = 0)
+
+    # On the probe samples alone (every sample on both levels) the nested
+    # estimator is plain Monte Carlo on the reference level: nothing is lost
+    start = mlmc_result(probe, ["c", "fine"]; scaled = true, nested = true)
+    mc = mlmc_result(probe, ["fine"])
+    @test start.nested
+    @test start.samples == [32, 32]
+    @test start.estimates[1] ≈ mc.estimates[1]
+    @test start.rmse[1] ≈ mc.rmse[1]
+    # whereas splitting the samples among the levels loses precision
+    @test mlmc_result(probe, ["c", "fine"]; scaled = true).rmse[1] > start.rmse[1]
+
+    # Probe statistics: with scaled corrections nested samples need less work,
+    # since the coarse evaluation of a correction also serves the coarsest level
+    split_stats = hierarchy_statistics(probe, ["c", "fine"]; scaled = true)
+    nested_stats = hierarchy_statistics(probe, ["c", "fine"]; scaled = true, nested = true)
+    @test nested_stats.costs ≈ [1.0, 100.0]
+    @test nested_stats.speedup[1] > split_stats.speedup[1]
+    @test first(rank_hierarchies(probe; scaled = true, nested = true)).names == ["c", "fine"]
+    # D_1 + D_2 is the variance of the reference level on the probe samples
+    @test sum(nested_stats.variances[:, 1]) ≈ hierarchy_statistics(probe, ["fine"]).variances[1, 1]
+
+    # An adaptive run from the probe keeps every probe sample on both levels and adds coarse samples
+    levels = hierarchy_levels(probe, ["c", "fine"])
+    res = mlmc_estimate_adaptive(levels, qois, draw; warm_start = start, tolerance = 0.05, info_level = 0,
+        iteration_cost_limit = 1000, nested = true)
+    @test res.nested
+    @test res.converged
+    @test res.weights == start.weights
+    @test res.samples[2] >= 32
+    @test res.samples[1] > res.samples[2]
+    @test res.level_samples[2] ⊆ res.level_samples[1]
+    @test res.rmse[1] <= 0.05
+    @test abs(res.estimates[1]) < 4 * res.rmse[1] + 0.02
+    @test res.warm_start_cost == start.cost
+    @test new_cost(res) ≈ store_cost(res.store) - store_cost(probe.store)
+    # The same samples split among the levels (independent levels) give a larger error
+    split_res = MLMCResult(res.store, ["c", "fine"]; weights = res.weights)
+    @test !split_res.nested
+    @test split_res.estimates[1] != res.estimates[1]
+    @test split_res.rmse[1] > res.rmse[1]
+
+    # Calibration of the error estimate: repeated nested runs from scratch on
+    # three levels with plain corrections
+    l1 = p -> ([2qf(p) + 0.1p[1]^2], 1.0)
+    l2 = p -> ([1.2qf(p) + 0.05p[1]], 10.0)
+    l3 = p -> ([qf(p)], 100.0)
+    errors = Float64[]
+    rmses = Float64[]
+    for rep in 1:40
+        r = mlmc_estimate_adaptive(Function[l1, l2, l3], qois, draw; tolerance = 0.1, initial_samples = 16,
+            info_level = 0, iteration_cost_limit = Inf, nested = true, level_names = ["l1", "l2", "l3"])
+        @test r.level_samples[3] ⊆ r.level_samples[2] ⊆ r.level_samples[1]
+        push!(errors, r.estimates[1])  # E[Q_3] = 0
+        push!(rmses, r.rmse[1])
+    end
+    @test abs(sum(errors) / length(errors)) < 4 * sqrt(sum(abs2, rmses) / length(rmses) / length(errors))
+    @test 0.5 < sqrt(sum(abs2, errors) / length(errors)) / (sum(rmses) / length(rmses)) < 1.6
+
+    # Nested samples need the store
+    @test_throws ArgumentError mlmc_estimate_adaptive(levels, qois, draw; tolerance = 0.1, info_level = 0,
+        nested = true, keep_samples = false)
+end

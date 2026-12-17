@@ -71,13 +71,14 @@ only be continued on the same levels.
 Fields:
 - `names`: level names, coarsest first.
 - `estimates`, `rmse`: per QoI the estimate and its estimated RMSE
-  `√(Σ_l V_l / N_l)` (statistical error only, no bias).
+  `√(Σ_l V_l / N_l)` (statistical error only, no bias; with `nested` samples
+  the covariances of the levels are included).
 - `samples`: samples per level.
 - `accs`: per level the accumulators of the QoIs (level 1) or QoI corrections
   (levels 2+), followed by that of the `variance_qoi`.
 - `cost_accs`: per level the accumulator of the cost of one sample (both
-  levels of a correction); may hold more observations than `samples`, e.g. all
-  probe samples.
+  levels of a correction; with `nested` samples, of the level alone); may hold
+  more observations than `samples`, e.g. all probe samples.
 - `cost`: total cost behind the result, everything it was started from
   included, e.g. the whole level probe; `warm_start_cost` is the part spent
   before this run, so `cost - warm_start_cost` ([`new_cost`](@ref)) is the cost
@@ -93,6 +94,14 @@ Fields:
   scaled corrections (control variates, as in multifidelity Monte Carlo) use
   [`regression_weights`](@ref), which make the corrections small when a level
   is strongly correlated with the one above but has another spread.
+- `nested`: whether the levels share samples. Without, each sample serves one
+  level and the levels are independent (classical MLMC). With nested samples
+  level `l` uses every sample with evaluations of levels `1:l`, so the samples of
+  a level are also samples of all the levels below it: an evaluation is never
+  left unused, e.g. the coarse evaluation of a correction also enters the
+  coarsest level. The estimate is the same telescoping sum, now of dependent
+  terms; this is multifidelity Monte Carlo (Peherstorfer, Willcox and
+  Gunzburger 2016) when the weights are the [`regression_weights`](@ref).
 """
 struct MLMCResult
     names::Vector{String}
@@ -109,25 +118,35 @@ struct MLMCResult
     store::Union{Nothing, SampleStore}
     level_samples::Vector{Vector{Int}}
     weights::Vector{Vector{Float64}}
+    nested::Bool
 end
 
 function MLMCResult(names, accs, cost_accs; cost::Real, warm_start_cost::Real = 0.0,
         tolerance::Real = NaN, converged::Bool = false, iterations::Int = 0,
         store::Union{Nothing, SampleStore} = nothing, level_samples = [Int[] for _ in accs],
-        weights = [ones(length(a)) for a in accs])
+        weights = [ones(length(a)) for a in accs], nested::Bool = false)
     L = length(accs)
     nq = length(accs[1]) - 1
     samples = [get_count(accs[l][end]) for l in 1:L]
     estimates = [sum(get_mean(accs[l][j]) for l in 1:L) for j in 1:nq]
-    rmse = [sqrt(sum(samples[l] > 0 ? get_variance(accs[l][j]) / samples[l] : 0.0 for l in 1:L)) for j in 1:nq]
+    w = [collect(Float64, x) for x in weights]
+    rmse = if nested && L > 1
+        isnothing(store) && throw(ArgumentError("nested samples need the sample store"))
+        names_s = collect(String, names)
+        [sqrt(max(_nested_variance(_nested_coefficients(store, names_s, level_samples, j, nq; weights = w), samples), 0.0))
+         for j in 1:nq]
+    else
+        [sqrt(sum(samples[l] > 0 ? get_variance(accs[l][j]) / samples[l] : 0.0 for l in 1:L)) for j in 1:nq]
+    end
     return MLMCResult(collect(String, names), estimates, rmse, samples, accs, cost_accs, Float64(cost),
-        Float64(warm_start_cost), Float64(tolerance), converged, iterations, store, level_samples,
-        [collect(Float64, w) for w in weights])
+        Float64(warm_start_cost), Float64(tolerance), converged, iterations, store, level_samples, w, nested)
 end
 
 # Accumulators of the hierarchy `names` from the stored samples of each level,
-# and cost accumulators from every stored sample with the evaluations a level needs
-function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing, weights = nothing)
+# and cost accumulators from every stored sample with the evaluations a level
+# needs (with `nested`, of the level alone on every sample it was evaluated on)
+function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing, weights = nothing,
+        nested::Bool = false)
     L = length(names)
     accs = [[OnlineAccumulator() for _ in 1:(n_qois + 1)] for _ in 1:L]
     for l in 1:L, s in level_samples[l]
@@ -138,29 +157,35 @@ function _accumulators(store::SampleStore, names, level_samples, n_qois; varianc
     end
     cost_accs = [OnlineAccumulator() for _ in 1:L]
     for l in 1:L, s in evaluated_samples(store, names[l])
-        _serves(store, names, l, s) && update!(cost_accs[l], _pair_cost(store, names, l, s))
+        if nested
+            update!(cost_accs[l], sample_cost(store, names[l], s))
+        elseif _serves(store, names, l, s)
+            update!(cost_accs[l], _pair_cost(store, names, l, s))
+        end
     end
     return accs, cost_accs
 end
 
 """
-    MLMCResult(store, names; split = :equal, variance_qoi = nothing, cost = store_cost(store), weights = nothing)
+    MLMCResult(store, names; split = :equal, variance_qoi = nothing, cost = store_cost(store), weights = nothing,
+               nested = false)
 
 The estimator on the hierarchy `names` that the samples in `store` give, without
-new evaluations (see [`assign_samples`](@ref)). Its cost is that of the whole
+new evaluations (see [`assign_samples`](@ref), or [`nested_samples`](@ref) with
+`nested = true`, where `split` is not used). Its cost is that of the whole
 store by default. `weights` are the level weights (default all 1, plain MLMC;
 see [`regression_weights`](@ref)).
 """
 function MLMCResult(store::SampleStore, names; split::Symbol = :equal, variance_qoi = nothing,
-        cost::Real = store_cost(store), weights = nothing)
+        cost::Real = store_cost(store), weights = nothing, nested::Bool = false)
     names = collect(String, string.(names))
-    level_samples, _ = assign_samples(store, names; split, variance_qoi, weights)
+    level_samples, _ = nested ? nested_samples(store, names) : assign_samples(store, names; split, variance_qoi, weights)
     first_name = findfirst(n -> !isempty(evaluated_samples(store, n)), names)
     isnothing(first_name) && throw(ArgumentError("no stored evaluations of the levels $names"))
     n_qois = length(store.records[names[first_name]].values[1])
-    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights)
+    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights, nested)
     w = isnothing(weights) ? [ones(n_qois + 1) for _ in names] : weights
-    return MLMCResult(names, accs, cost_accs; cost, store, level_samples, weights = w)
+    return MLMCResult(names, accs, cost_accs; cost, store, level_samples, weights = w, nested)
 end
 
 """
@@ -170,7 +195,7 @@ Cost of the samples the run behind `result` added: `result.cost - result.warm_st
 """
 new_cost(r::MLMCResult) = r.cost - r.warm_start_cost
 
-"""Mean cost of one sample per level (both levels of a correction)."""
+"""Mean cost of one sample per level (both levels of a correction; the level alone with nested samples)."""
 level_costs(r::MLMCResult) = [get_count(a) > 0 ? get_mean(a) : NaN for a in r.cost_accs]
 
 """Variance of the `variance_qoi` (level 1) or its correction (levels 2+) per level."""
@@ -183,7 +208,8 @@ function Base.show(io::IO, ::MIME"text/plain", r::MLMCResult)
     kind = L == 1 ? "Monte Carlo" : "$L levels"
     kept = isnothing(r.store) ? "accumulators only" : "$(length(r.store)) stored samples"
     scaled = all(x -> all(==(1), x), r.weights) ? "" : ", scaled corrections"
-    println(io, "MLMCResult: $kind, $status, $kept$scaled")
+    nested = r.nested && L > 1 ? ", nested samples" : ""
+    println(io, "MLMCResult: $kind, $status, $kept$scaled$nested")
     C = level_costs(r)
     V = level_variances(r)
     rows = Matrix{Any}(undef, L, 5)
@@ -574,6 +600,18 @@ so new batches are merged without reprocessing earlier data.
     has before the first allocation; levels with fewer are topped up in the
     warm-up. Raise it when the warm start has few samples per level, since the
     allocation trusts the variances it gives.
+- `nested::Bool = false`: Let the levels share samples (see [`MLMCResult`](@ref)):
+    a new sample for level `l` is evaluated on all the levels `1:l` and enters
+    every one of them, and the stored samples of a `warm_start` enter every level
+    they have the evaluations for, instead of being split among the levels. The
+    allocation is that of multifidelity Monte Carlo: `N_l ∝ √(D_l / c_l)`, with
+    `c_l` the cost of level `l` alone (also the meaning of a fixed
+    `cost_per_level`) and `D_l = V_l + 2 Σ_{m>l} Cov(Δ_l, Δ_m)` the variance of
+    the contribution `Δ_l` of level `l` plus its covariances with the levels
+    above, made non-increasing towards the top. Best with scaled corrections
+    (`weights`), which make the covariances small. Needs `keep_samples = true`.
+    With `complete = true`, warm-start samples that miss a level below their
+    highest one get the missing levels evaluated.
 
 # Returns
 An [`MLMCResult`](@ref) with the estimates (`result.estimates`, length `Q`), their
@@ -603,6 +641,7 @@ function mlmc_estimate_adaptive(
     split::Symbol = :equal,
     complete::Bool = true,
     weights = nothing,
+    nested::Bool = false,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -617,6 +656,7 @@ function mlmc_estimate_adaptive(
     @assert initial_samples >= 2 "Need at least 2 initial samples to estimate variance"
     @assert info_level >= 0 "info_level must be non-negative"
     @assert min_samples >= 2 "Need at least 2 samples per level to estimate variance"
+    nested && !keep_samples && throw(ArgumentError("nested samples need keep_samples = true"))
 
     if ismissing(cost_per_level)
         cost_per_level = ones(Float64, n_levels)
@@ -656,8 +696,10 @@ function mlmc_estimate_adaptive(
     level_samples = [Int[] for _ in 1:n_levels]
     completable = Tuple{Int, Int}[]
     same_levels = !isnothing(warm_start) && names == warm_start.names
+    # Continue the accumulators of the warm start, or rebuild them from its samples
+    continued = same_levels && !nested && !warm_start.nested
     w = if !isnothing(weights)
-        same_levels && !(collect.(weights) ≈ warm_start.weights) && throw(ArgumentError(
+        continued && !(collect.(weights) ≈ warm_start.weights) && throw(ArgumentError(
             "weights differ from those of warm_start on the same levels; its accumulators hold its weighted corrections"))
         [collect(Float64, x) for x in weights]
     elseif same_levels
@@ -669,7 +711,12 @@ function mlmc_estimate_adaptive(
     @assert all(w[end] .== 1) "the weights of the top level must be 1"
     if !isnothing(warm_start)
         warm_start_cost = warm_start.cost
-        if same_levels
+        if same_levels && !nested && warm_start.nested && !isnothing(warm_start.store)
+            continued = false
+        elseif same_levels && !nested && warm_start.nested
+            throw(ArgumentError("warm_start has nested samples but kept no store to split them among the levels"))
+        end
+        if continued
             @assert all(a -> length(a) == k, warm_start.accs) "warm_start has a different number of QoIs"
             accs = deepcopy(warm_start.accs)
             cost_accs = deepcopy(warm_start.cost_accs)
@@ -684,9 +731,10 @@ function mlmc_estimate_adaptive(
                 "warm_start has the levels $(warm_start.names), not $names, and kept no samples to reuse (keep_samples = false)"))
             store = deepcopy(warm_start.store)
             store.keep_outputs = keep_outputs
-            level_samples, completable = assign_samples(store, names; split, variance_qoi, weights = w)
+            level_samples, completable = nested ? nested_samples(store, names) :
+                                         assign_samples(store, names; split, variance_qoi, weights = w)
             complete || empty!(completable)
-            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w)
+            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested)
             n_qois_stored = something(findfirst(n -> !isempty(evaluated_samples(store, n)), names), 0)
             n_qois_stored > 0 && @assert length(store.records[names[n_qois_stored]].values[1]) == n_qois "warm_start has a different number of QoIs"
         end
@@ -760,6 +808,123 @@ function mlmc_estimate_adaptive(
                 end
             end
         end
+    end
+
+    # Nested samples: the accumulators are rebuilt from the store after new
+    # evaluations, since a sample enters several levels
+    function _rebuild!()
+        level_samples, _ = nested_samples(store, names)
+        accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested = true)
+        if estimate_cost
+            for lvl in 1:n_levels
+                get_count(cost_accs[lvl]) > 0 && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
+            end
+        end
+    end
+    if nested
+        # Complete stored samples that miss levels below their highest one
+        for (s, h) in completable
+            params = sample_params(store, s)
+            for lvl in 1:(h - 1)
+                has_evaluation(store, names[lvl], s) || _evaluate_and_record(lvl, params, s)
+            end
+        end
+        _rebuild!()
+        # Draw `new[l]` samples evaluated on the levels 1:l
+        function _draw_nested!(new)
+            for lvl in n_levels:-1:1
+                new[lvl] > 0 || continue
+                info_level > 1 && @info "\tLevels 1:$lvl: drawing $(new[lvl]) samples"
+                body = function ()
+                    params = draw_parameters()
+                    s = _new_sample(params)
+                    for l in lvl:-1:1
+                        _evaluate_and_record(l, params, s)
+                    end
+                end
+                if parallel
+                    Threads.@threads for _ in 1:new[lvl]
+                        body()
+                    end
+                else
+                    foreach(_ -> body(), 1:new[lvl])
+                end
+            end
+            _rebuild!()
+        end
+        # New samples per top level for the sample counts `target` (non-increasing
+        # towards the top): a sample for level l also counts for the levels below
+        function _new_for(target, counts)
+            new = zeros(Int, n_levels)
+            for lvl in n_levels:-1:1
+                new[lvl] = max(0, target[lvl] - counts[lvl] - sum(new[(lvl + 1):end]; init = 0))
+            end
+            return new
+        end
+        _counts() = [length(level_samples[l]) for l in 1:n_levels]
+        _rmse() = [sqrt(max(_nested_variance(_nested_coefficients(store, names, level_samples, j, n_qois; weights = w),
+            _counts()), 0.0)) for j in 1:n_qois]
+
+        first_target = isnothing(warm_start) ? fill(initial_samples, n_levels) : fill(min_samples, n_levels)
+        warmup_new = _new_for(first_target, _counts())
+        info_level > 0 && mlmc_print_iteration_start("Warmup", warmup_new, warmup_new)
+        _draw_nested!(warmup_new)
+        estimate_now = [sum(get_mean(accs[l][j]) for l in 1:n_levels) for j in 1:n_qois]
+        qoi_scale = max(n_qois == 1 ? abs(estimate_now[1]) : sqrt(sum(abs2, estimate_now)), eps(Float64))
+        effective_tolerance = ismissing(tolerance) ? Float64(relative_tolerance) * qoi_scale : Float64(tolerance)
+        info_level > 0 && mlmc_print_iteration_summary("Warmup", _counts(), Float64.(cost_per_level), accs, n_qois,
+            zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
+
+        converged = false
+        completed_iterations = 0
+        for iter in 1:max_iterations
+            completed_iterations = iter
+            if estimate_cost
+                for lvl in 1:n_levels
+                    (!isfinite(cost_per_level[lvl]) || cost_per_level[lvl] <= 0) && (cost_per_level[lvl] = 1.0)
+                end
+            end
+            c = Float64.(cost_per_level)
+            D = _nested_coefficients(store, names, level_samples, k, n_qois; variance_qoi, weights = w)
+            a = _nested_allocation(D, c)
+            # N = t a with variance Σ D_l / N_l = tolerance² / 2
+            t = 2 * sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in 1:n_levels) / effective_tolerance^2
+            target = [min(t * a[l], Float64(typemax(Int) ÷ 2)) for l in 1:n_levels]
+            target = ceil.(Int, target)
+            counts = _counts()
+            requested = target .- counts
+            new = _new_for(target, counts)
+            # Cap the cost of the new samples per top level, as in the independent case
+            for lvl in 1:n_levels
+                max_new = c[end] * iteration_cost_limit / max(sum(c[1:lvl]), eps(Float64))
+                isfinite(max_new) && (new[lvl] = min(new[lvl], max(1, floor(Int, max_new))))
+            end
+            info_level > 0 && mlmc_print_iteration_start(iter, requested, new)
+            if all(n -> n <= 0, new)
+                converged = true
+                break
+            end
+            _draw_nested!(new)
+            info_level > 0 && mlmc_print_iteration_summary("Iteration $iter", _counts(), Float64.(cost_per_level), accs,
+                n_qois, requested, new; rmse = _rmse())
+        end
+        info_level > 0 && mlmc_print_iteration_summary("Final", _counts(), Float64.(cost_per_level), accs, n_qois,
+            zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
+        if estimate_cost
+            added = store_cost(store) - store_cost_before
+        else
+            counts = _counts()
+            added = sum((counts[l] - counts_before[l]) * cost_per_level[l] for l in 1:n_levels)
+            cost_accs = [OnlineAccumulator(counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
+        end
+        result = MLMCResult(names, accs, cost_accs; cost = warm_start_cost + added, warm_start_cost,
+            tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples,
+            weights = w, nested = true)
+        if info_level > 0
+            println("Completed iterations: $(completed_iterations), converged: $(converged)")
+            show(stdout, MIME"text/plain"(), result)
+        end
+        return result
     end
 
     # Complete stored samples that have only the upper level of a pair

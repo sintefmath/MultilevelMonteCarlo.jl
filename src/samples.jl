@@ -218,3 +218,81 @@ function assign_samples(store::SampleStore, names; split::Symbol = :equal, varia
 end
 
 _var(x) = length(x) < 2 ? 0.0 : (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
+
+"""
+    nested_samples(store, names; exclude = ()) -> (level_samples, completable)
+
+Nested sample sets for the hierarchy `names` (coarsest first): level `l` gets
+every stored sample on which the levels `names[1:l]` were all evaluated, so
+the samples of level `l + 1` are also samples of level `l`. Each sample thus
+serves every level it was evaluated on: a sample evaluated on the whole
+hierarchy enters the coarsest level, every correction and the top level.
+
+`completable` lists `(s, h)` for the samples that have an evaluation of
+`names[h]` (the highest) but miss one of the levels below it: evaluating the
+missing levels on them would make them samples of levels `1:h`, e.g. the
+samples of Monte Carlo on the fine level. Samples in `exclude` are left out.
+"""
+function nested_samples(store::SampleStore, names; exclude = ())
+    L = length(names)
+    level_samples = [Int[] for _ in 1:L]
+    completable = Tuple{Int, Int}[]
+    excluded = Set{Int}(exclude)
+    for s in 1:length(store)
+        s in excluded && continue
+        h = findlast(l -> has_evaluation(store, names[l], s), 1:L)
+        isnothing(h) && continue
+        top = something(findfirst(l -> !has_evaluation(store, names[l], s), 1:L), L + 1) - 1
+        for l in 1:top
+            push!(level_samples[l], s)
+        end
+        top < h && push!(completable, (s, h))
+    end
+    return level_samples, completable
+end
+
+# Variance coefficients of the estimator with nested samples, for QoI j (the
+# variance QoI at n_qois + 1): with N_l = |S_l| and S_m ⊆ S_l for m > l,
+#   Var = Σ_l Var(Δ_l)/N_l + 2 Σ_{l<m} Cov(Δ_l, Δ_m)/N_l = Σ_l D_l / N_l,
+#   D_l = Var(Δ_l) + 2 Σ_{m>l} Cov(Δ_l, Δ_m),
+# where Δ_l is the contribution of level l (see `_contribution`). Var(Δ_l) is
+# estimated on S_l and Cov(Δ_l, Δ_m) on S_m. With the regression weights of two
+# levels the covariance vanishes, and D_l are the MLMC variances.
+function _nested_coefficients(store, names, level_samples, j, n_qois; variance_qoi = nothing, weights = nothing)
+    L = length(names)
+    Δ(l, s) = j <= n_qois ? _contribution(store, names, l, s, j, weights) :
+              _vq_contribution(store, names, l, s, variance_qoi, weights)
+    D = zeros(L)
+    for l in 1:L
+        D[l] = _var([Δ(l, s) for s in level_samples[l]])
+        for m in (l + 1):L
+            S = level_samples[m]
+            D[l] += 2 * _cov([Δ(l, s) for s in S], [Δ(m, s) for s in S])
+        end
+    end
+    return D
+end
+
+_nested_variance(D, N) = sum(N[l] > 0 ? D[l] / N[l] : 0.0 for l in eachindex(D))
+
+# Sample counts with nested samples, up to a common factor: N_l ∝ √(D_l / c_l)
+# with c_l the cost of level l alone (each sample of S_l pays it once), made
+# non-increasing towards the top (S_{l+1} ⊆ S_l). Coefficients D_l ≤ 0 (a level
+# that does not help) get no samples beyond those of the level above.
+function _nested_allocation(D, c)
+    a = sqrt.(max.(D, 0.0) ./ max.(c, eps()))
+    for l in (length(a) - 1):-1:1
+        a[l] = max(a[l], a[l + 1])
+    end
+    return a
+end
+
+# Work (cost × variance) of the nested estimator per unit squared tolerance, for
+# the allocation `_nested_allocation`: N = t a gives variance Σ D_l/(t a_l) and
+# cost t Σ a_l c_l, so for variance ε² the cost is (Σ a_l c_l)(Σ D_l / a_l) / ε².
+# Equal to the MLMC work (Σ_l √(D_l c_l))² when the allocation needs no fix.
+function _nested_work(D, c)
+    a = _nested_allocation(D, c)
+    all(iszero, a) && return 0.0
+    return sum(a .* c) * max(sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in eachindex(a)), 0.0)
+end

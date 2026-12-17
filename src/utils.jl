@@ -44,7 +44,8 @@ function mlmc_print_iteration_summary(
     accs,
     n_qois::Integer,
     requested::AbstractVector{<:Integer},
-    capped::AbstractVector{<:Integer},
+    capped::AbstractVector{<:Integer};
+    rmse = nothing,
 )
     req = max.(requested, 0)
     planned = max.(capped, 0)
@@ -78,7 +79,7 @@ function mlmc_print_iteration_summary(
     for j in 1:n_qois
         mean_j = sum(get_mean(accs[lvl][j]) for lvl in 1:n_levels)
         variance_j = sum(get_variance(accs[lvl][j]) / max(current_counts[lvl], 1) for lvl in 1:n_levels)
-        rmse_j = sqrt(max(variance_j, 0.0))
+        rmse_j = isnothing(rmse) ? sqrt(max(variance_j, 0.0)) : rmse[j]
         qoi_summary[j, 1] = j
         qoi_summary[j, 2] = mean_j
         qoi_summary[j, 3] = rmse_j
