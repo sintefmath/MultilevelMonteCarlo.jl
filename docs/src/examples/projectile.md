@@ -214,13 +214,13 @@ The adaptive variant iteratively refines sample counts to meet the target
 tolerance:
 
 ```@example projectile
-adaptive_result, adaptive_counts = mlmc_estimate_adaptive(
+adaptive = mlmc_estimate_adaptive(
     levels, qoi_functions,
-    () -> rand(parameters_uncertain),
-    cost_per_level, tolerance;
+    () -> rand(parameters_uncertain);
+    cost_per_level, tolerance,
     initial_samples = 100,
 )
-println("Adaptive MLMC: distance = ", round(adaptive_result[1], digits=3),
-        ", max height = ", round(adaptive_result[2], digits=3))
-println("Final sample counts: ", adaptive_counts)
+println("Adaptive MLMC: distance = ", round(adaptive.estimates[1], digits=3),
+        ", max height = ", round(adaptive.estimates[2], digits=3))
+println("Final sample counts: ", adaptive.samples)
 ```

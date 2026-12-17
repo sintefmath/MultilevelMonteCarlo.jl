@@ -52,6 +52,146 @@ function merge!(dest::OnlineAccumulator, src::OnlineAccumulator)
     return dest
 end
 
+#= ── MLMC result ───────────────────────────────────────────────────────── =#
+
+"""
+    MLMCResult
+
+State and outcome of a Monte Carlo or MLMC estimator (Monte Carlo is the
+one-level case). Returned by [`mlmc_estimate_adaptive`](@ref),
+[`mc_estimate_adaptive`](@ref) and, for the samples of a level probe,
+[`mlmc_result`](@ref).
+
+Any result can be the `warm_start` of `mlmc_estimate_adaptive` or
+`mc_estimate_adaptive`, and of [`probe_levels`](@ref), if it keeps its samples
+(`store`): the stored evaluations of the levels are matched by name and reused.
+A result kept with `keep_samples = false` holds only the accumulators and can
+only be continued on the same levels.
+
+Fields:
+- `names`: level names, coarsest first.
+- `estimates`, `rmse`: per QoI the estimate and its estimated RMSE
+  `√(Σ_l V_l / N_l)` (statistical error only, no bias).
+- `samples`: samples per level.
+- `accs`: per level the accumulators of the QoIs (level 1) or QoI corrections
+  (levels 2+), followed by that of the `variance_qoi`.
+- `cost_accs`: per level the accumulator of the cost of one sample (both
+  levels of a correction); may hold more observations than `samples`, e.g. all
+  probe samples.
+- `cost`: total cost behind the result, everything it was started from
+  included, e.g. the whole level probe; `warm_start_cost` is the part spent
+  before this run, so `cost - warm_start_cost` ([`new_cost`](@ref)) is the cost
+  of the evaluations this run added.
+- `tolerance`, `converged`, `iterations`: of the run (`NaN`, `false`, `0` for
+  a result that was not run).
+- `store`: the [`SampleStore`](@ref) with the samples and the evaluations of
+  the levels on them, or `nothing`; `level_samples[l]` are the samples of
+  level `l` in the store.
+"""
+struct MLMCResult
+    names::Vector{String}
+    estimates::Vector{Float64}
+    rmse::Vector{Float64}
+    samples::Vector{Int}
+    accs::Vector{Vector{OnlineAccumulator}}
+    cost_accs::Vector{OnlineAccumulator}
+    cost::Float64
+    warm_start_cost::Float64
+    tolerance::Float64
+    converged::Bool
+    iterations::Int
+    store::Union{Nothing, SampleStore}
+    level_samples::Vector{Vector{Int}}
+end
+
+function MLMCResult(names, accs, cost_accs; cost::Real, warm_start_cost::Real = 0.0,
+        tolerance::Real = NaN, converged::Bool = false, iterations::Int = 0,
+        store::Union{Nothing, SampleStore} = nothing, level_samples = [Int[] for _ in accs])
+    L = length(accs)
+    nq = length(accs[1]) - 1
+    samples = [get_count(accs[l][end]) for l in 1:L]
+    estimates = [sum(get_mean(accs[l][j]) for l in 1:L) for j in 1:nq]
+    rmse = [sqrt(sum(samples[l] > 0 ? get_variance(accs[l][j]) / samples[l] : 0.0 for l in 1:L)) for j in 1:nq]
+    return MLMCResult(collect(String, names), estimates, rmse, samples, accs, cost_accs, Float64(cost),
+        Float64(warm_start_cost), Float64(tolerance), converged, iterations, store, level_samples)
+end
+
+# Accumulators of the hierarchy `names` from the stored samples of each level,
+# and cost accumulators from every stored sample with the evaluations a level needs
+function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing)
+    L = length(names)
+    accs = [[OnlineAccumulator() for _ in 1:(n_qois + 1)] for _ in 1:L]
+    for l in 1:L, s in level_samples[l]
+        for j in 1:n_qois
+            update!(accs[l][j], _contribution(store, names, l, s, j))
+        end
+        update!(accs[l][n_qois + 1], _vq_contribution(store, names, l, s, variance_qoi))
+    end
+    cost_accs = [OnlineAccumulator() for _ in 1:L]
+    for l in 1:L, s in evaluated_samples(store, names[l])
+        _serves(store, names, l, s) && update!(cost_accs[l], _pair_cost(store, names, l, s))
+    end
+    return accs, cost_accs
+end
+
+"""
+    MLMCResult(store, names; split = :equal, variance_qoi = nothing, cost = store_cost(store))
+
+The estimator on the hierarchy `names` that the samples in `store` give, without
+new evaluations (see [`assign_samples`](@ref)). Its cost is that of the whole
+store by default.
+"""
+function MLMCResult(store::SampleStore, names; split::Symbol = :equal, variance_qoi = nothing,
+        cost::Real = store_cost(store))
+    names = collect(String, string.(names))
+    level_samples, _ = assign_samples(store, names; split, variance_qoi)
+    first_name = findfirst(n -> !isempty(evaluated_samples(store, n)), names)
+    isnothing(first_name) && throw(ArgumentError("no stored evaluations of the levels $names"))
+    n_qois = length(store.records[names[first_name]].values[1])
+    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi)
+    return MLMCResult(names, accs, cost_accs; cost, store, level_samples)
+end
+
+"""
+    new_cost(result::MLMCResult)
+
+Cost of the samples the run behind `result` added: `result.cost - result.warm_start_cost`.
+"""
+new_cost(r::MLMCResult) = r.cost - r.warm_start_cost
+
+"""Mean cost of one sample per level (both levels of a correction)."""
+level_costs(r::MLMCResult) = [get_count(a) > 0 ? get_mean(a) : NaN for a in r.cost_accs]
+
+"""Variance of the `variance_qoi` (level 1) or its correction (levels 2+) per level."""
+level_variances(r::MLMCResult) = [get_variance(a[end]) for a in r.accs]
+
+function Base.show(io::IO, ::MIME"text/plain", r::MLMCResult)
+    L = length(r.names)
+    status = r.iterations == 0 ? "from earlier samples, not run" :
+             (r.converged ? "converged" : "not converged") * " after $(r.iterations) iterations, tolerance $(round(r.tolerance, sigdigits = 3))"
+    kind = L == 1 ? "Monte Carlo" : "$L levels"
+    kept = isnothing(r.store) ? "accumulators only" : "$(length(r.store)) stored samples"
+    println(io, "MLMCResult: $kind, $status, $kept")
+    C = level_costs(r)
+    V = level_variances(r)
+    rows = Matrix{Any}(undef, L, 5)
+    for l in 1:L
+        rows[l, :] = Any[l, r.names[l], r.samples[l], round(C[l], sigdigits = 4), round(V[l], sigdigits = 4)]
+    end
+    PrettyTables.pretty_table(io, rows; column_labels = ["Level", "Name", "Samples", "Cost/sample", "Variance"],
+        alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
+    println(io, "Cost: total $(round(r.cost, sigdigits = 5)) = warm start $(round(r.warm_start_cost, sigdigits = 5))",
+        " + new $(round(new_cost(r), sigdigits = 5))")
+    rows = Matrix{Any}(undef, length(r.estimates), 3)
+    for j in eachindex(r.estimates)
+        rows[j, :] = Any[j, round(r.estimates[j], sigdigits = 6), round(r.rmse[j], sigdigits = 3)]
+    end
+    PrettyTables.pretty_table(io, rows; column_labels = ["QoI", "Estimate", "RMSE"],
+        alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
+end
+
+Base.show(io::IO, r::MLMCResult) = print(io, "MLMCResult($(length(r.names)) levels, estimates $(round.(r.estimates, sigdigits = 4)))")
+
 #= ── Sample dispatchers ─────────────────────────────────────────────────── =#
 
 """
@@ -340,8 +480,8 @@ end
                           tolerance=missing, relative_tolerance=1e-3,
                           cost_per_level=missing, variance_qoi=nothing,
                           initial_samples=100, parallel=false,
-                          max_iterations=20, info_level=1)
-                          -> (estimates, samples_per_level)
+                          max_iterations=20, info_level=1, warm_start=nothing)
+                          -> MLMCResult
 
 Adaptively compute MLMC estimates by running pilot samples, computing the
 optimal allocation, and iteratively adding samples until the budget is met.
@@ -386,19 +526,42 @@ so new batches are merged without reprocessing earlier data.
 - `max_iterations::Int = 20`: Safety limit on refinement iterations.
 - `info_level::Int = 1`: Print MLMC progress summaries when `> 0`, including
     warmup and per-iteration statistics.
-- `warm_start = nothing`: An [`MLMCWarmStart`](@ref) with statistics of the levels
-    from earlier samples, typically [`mlmc_warm_start`](@ref) of a level probe.
-    Its QoI and variance accumulators and level costs (when `cost_per_level` is
-    `missing`) start the run, and only levels with fewer than `min_samples`
-    samples get warm-up samples, so `initial_samples` is not used.
+- `warm_start = nothing`: An [`MLMCResult`](@ref) to start from, and only levels
+    with fewer than `min_samples` samples get warm-up samples, so
+    `initial_samples` is not used. Its `cost` becomes the `warm_start_cost` of
+    the result.
+    - On the same levels (same `level_names`) the run continues it: the same
+      samples, accumulators and level costs (when `cost_per_level` is `missing`).
+    - On other levels its stored samples are reused (it must keep them, see
+      `keep_samples`): levels are matched by name, and every stored sample that
+      has the evaluations of a level of this hierarchy (and of the level below)
+      becomes a sample of that level (see [`assign_samples`](@ref), with
+      `split`). With `complete = true`, samples that have only the upper level
+      of a pair, e.g. the samples of a Monte Carlo run on the finest level, get
+      the lower level evaluated on their parameters and become samples of that
+      pair; this is new cost, usually small next to the reused evaluations.
+    This covers a probe ([`mlmc_result`](@ref)), a Monte Carlo result, and an
+    MLMC result on another hierarchy.
+- `level_names = nothing`: Names of the levels; default those of `warm_start`,
+    or `"level 1"`, `"level 2"`, …. Needed to reuse the samples of a result on
+    other levels.
+- `keep_samples = true`: Keep the samples and the evaluations of every level on
+    them in the result (`result.store`), so that MC, MLMC and the probe can reuse
+    them. With `false` the result holds only the accumulators (constant memory)
+    and can only be continued on the same levels. `keep_params = true` keeps the
+    parameters of the samples, which are needed to evaluate other levels on
+    them; `keep_outputs = false` the level outputs.
+- `split = :equal`, `complete = true`: see `warm_start`.
 - `min_samples::Int = 2`: With `warm_start`, the number of samples every level
     has before the first allocation; levels with fewer are topped up in the
     warm-up. Raise it when the warm start has few samples per level, since the
     allocation trusts the variances it gives.
 
 # Returns
-`(estimates, samples_per_level)` where `estimates::Vector{Float64}` has length
-`Q` and `samples_per_level::Vector{Int}` is the final allocation.
+An [`MLMCResult`](@ref) with the estimates (`result.estimates`, length `Q`), their
+RMSE, the samples per level (`result.samples`) and the cost: in total, of the
+warm start and of the samples this run added ([`new_cost`](@ref)). It can be
+passed as `warm_start` to a new run.
 """
 function mlmc_estimate_adaptive(
     levels::AbstractVector{<:Function},
@@ -413,8 +576,14 @@ function mlmc_estimate_adaptive(
     max_iterations::Int = 20,
     iteration_cost_limit::Union{Real, Missing} = 1,
     info_level::Int = 1,
-    warm_start = nothing,
+    warm_start::Union{Nothing, MLMCResult} = nothing,
     min_samples::Int = 2,
+    level_names = nothing,
+    keep_samples::Bool = true,
+    keep_params::Bool = true,
+    keep_outputs::Bool = false,
+    split::Symbol = :equal,
+    complete::Bool = true,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -457,34 +626,87 @@ function mlmc_estimate_adaptive(
     #   index   n_qois+1   → variance_qoi value (level 1) or correction (levels 2+)
     k = n_qois + 1
     accs = [[OnlineAccumulator() for _ in 1:k] for _ in 1:n_levels]
-    if estimate_cost
-        cost_accs = [OnlineAccumulator() for _ in 1:n_levels]
-    end
+    cost_accs = [OnlineAccumulator() for _ in 1:n_levels]
     warmup_counts = fill(initial_samples, n_levels)
+    warm_start_cost = 0.0
+    names = isnothing(level_names) ? (isnothing(warm_start) ? ["level $l" for l in 1:n_levels] : warm_start.names) :
+            collect(String, string.(level_names))
+    @assert length(names) == n_levels "got $(length(names)) level names for $n_levels levels"
+    @assert allunique(names) "level names must be unique"
+    store = keep_samples ? SampleStore(; keep_params, keep_outputs) : nothing
+    level_samples = [Int[] for _ in 1:n_levels]
+    completable = Tuple{Int, Int}[]
     if !isnothing(warm_start)
-        @assert length(warm_start.accs) == n_levels "warm_start has $(length(warm_start.accs)) levels, expected $n_levels"
-        @assert all(a -> length(a) == k, warm_start.accs) "warm_start has a different number of QoIs"
-        accs = deepcopy(warm_start.accs)
+        warm_start_cost = warm_start.cost
+        if names == warm_start.names
+            @assert all(a -> length(a) == k, warm_start.accs) "warm_start has a different number of QoIs"
+            accs = deepcopy(warm_start.accs)
+            cost_accs = deepcopy(warm_start.cost_accs)
+            store = deepcopy(warm_start.store)
+            level_samples = isnothing(store) ? level_samples : deepcopy(warm_start.level_samples)
+            if !keep_samples
+                store = nothing
+                level_samples = [Int[] for _ in 1:n_levels]
+            end
+        else
+            isnothing(warm_start.store) && throw(ArgumentError(
+                "warm_start has the levels $(warm_start.names), not $names, and kept no samples to reuse (keep_samples = false)"))
+            store = deepcopy(warm_start.store)
+            store.keep_outputs = keep_outputs
+            level_samples, completable = assign_samples(store, names; split, variance_qoi)
+            complete || empty!(completable)
+            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi)
+            n_qois_stored = something(findfirst(n -> !isempty(evaluated_samples(store, n)), names), 0)
+            n_qois_stored > 0 && @assert length(store.records[names[n_qois_stored]].values[1]) == n_qois "warm_start has a different number of QoIs"
+        end
         if estimate_cost
-            cost_accs = deepcopy(warm_start.costs)
             for lvl in 1:n_levels
                 get_count(cost_accs[lvl]) > 0 && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
             end
         end
         warmup_counts = [max(0, min_samples - get_count(accs[lvl][k])) for lvl in 1:n_levels]
-        info_level > 0 && @info "MLMC warm start from $(join(warm_start.names, " → ")) with $([get_count(a[k]) for a in accs]) samples"
+        info_level > 0 && @info "MLMC warm start from $(join(warm_start.names, " → ")) for $(join(names, " → ")) with $([get_count(a[k]) for a in accs]) samples" *
+            (isempty(completable) ? "" : ", completing $(length(completable)) samples")
+    end
+    # Cost already spent, to get the cost of the evaluations of this run
+    counts_before = [get_count(accs[lvl][k]) for lvl in 1:n_levels]
+    cost_sums_before = [get_count(a) * get_mean(a) for a in cost_accs]
+    store_cost_before = isnothing(store) ? 0.0 : store_cost(store)
+    store_lock = ReentrantLock()
+
+    # Evaluate a level, record it on sample s of the store, and return its QoIs and variance QoI
+    function _evaluate_and_record(lvl, params, s)
+        out, cost = _eval_level(levels[lvl], params)
+        q = Float64[qoi_functions[j](out) for j in 1:n_qois]
+        v = Float64(vqoi(out))
+        if !isnothing(store)
+            lock(store_lock) do
+                record!(store, names[lvl], s, q, v, cost, out)
+            end
+        end
+        return q, v, cost
+    end
+    function _new_sample(params)
+        isnothing(store) && return 0
+        return lock(() -> add_sample!(store, params), store_lock)
+    end
+    function _assign!(lvl, s)
+        isnothing(store) && return
+        lock(() -> push!(level_samples[lvl], s), store_lock)
     end
 
-    # Sample body for a given level (zero-allocation inner loop)
+    # Sample body for a given level
     function _sample_body(lvl)
         if lvl == 1
             return function (thread_accs)
                 params = draw_parameters()
-                out, cost = _eval_level(levels[1], params)
+                s = _new_sample(params)
+                q, v, cost = _evaluate_and_record(1, params, s)
                 for j in 1:n_qois
-                    update!(thread_accs[j], qoi_functions[j](out))
+                    update!(thread_accs[j], q[j])
                 end
-                update!(thread_accs[k], vqoi(out))
+                update!(thread_accs[k], v)
+                _assign!(1, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost)
                     cost_per_level[lvl] = get_mean(cost_accs[lvl])
@@ -493,18 +715,38 @@ function mlmc_estimate_adaptive(
         else
             return function (thread_accs)
                 params = draw_parameters()
-                out_f, cost_f = _eval_level(levels[lvl], params)
-                out_c, cost_c = _eval_level(levels[lvl - 1], params)
+                s = _new_sample(params)
+                qf, vf, cost_f = _evaluate_and_record(lvl, params, s)
+                qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
                 for j in 1:n_qois
-                    update!(thread_accs[j], qoi_functions[j](out_f) - qoi_functions[j](out_c))
+                    update!(thread_accs[j], qf[j] - qc[j])
                 end
-                update!(thread_accs[k], vqoi(out_f) - vqoi(out_c))
+                update!(thread_accs[k], vf - vc)
+                _assign!(lvl, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost_f + cost_c)
                     cost_per_level[lvl] = get_mean(cost_accs[lvl])
                 end
             end
         end
+    end
+
+    # Complete stored samples that have only the upper level of a pair
+    for (s, lvl) in completable
+        params = sample_params(store, s)
+        qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
+        qf = sample_values(store, names[lvl], s)
+        vf = sample_vq(store, names[lvl], s, variance_qoi)
+        for j in 1:n_qois
+            update!(accs[lvl][j], qf[j] - qc[j])
+        end
+        update!(accs[lvl][k], vf - vc)
+        push!(level_samples[lvl], s)
+        update!(cost_accs[lvl], sample_cost(store, names[lvl], s) + cost_c)
+        estimate_cost && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
+    end
+    if !isempty(completable)
+        warmup_counts = [max(0, min_samples - get_count(accs[lvl][k])) for lvl in 1:n_levels]
     end
 
     # Warmup samples
@@ -563,11 +805,11 @@ function mlmc_estimate_adaptive(
         needed = copy(requested)
 
         # Cap per-level new work so each level adds at most 10% of total work so far.
-        max_cost = cost_per_level[end]*iteration_cost_limit
+        max_cost = cost_per_level[end] * iteration_cost_limit
         for lvl in 1:n_levels
             level_cost = max(Float64(cost_per_level[lvl]), eps(Float64))
-            max_new = max(1, floor(Int, max_cost / level_cost))
-            needed[lvl] = clamp(needed[lvl], 0, max_new)
+            max_new = max_cost / level_cost
+            needed[lvl] = isfinite(max_new) ? clamp(needed[lvl], 0, max(1, floor(Int, max_new))) : max(needed[lvl], 0)
         end
 
         if info_level > 0
@@ -602,23 +844,47 @@ function mlmc_estimate_adaptive(
             zeros(Int, n_levels),
             zeros(Int, n_levels),
         )
-        mlmc_print_final_statistics(
-            current_counts,
-            Float64.(cost_per_level),
-            effective_tolerance,
-            qoi_after_warmup,
-            completed_iterations,
-            converged,
-        )
     end
 
-    # Final estimates from accumulated QoI means
-    estimates = zeros(Float64, n_qois)
-    for j in 1:n_qois
-        estimates[j] = sum(get_mean(accs[lvl][j]) for lvl in 1:n_levels)
+    # Cost of this run: the measured costs of all its evaluations (from the store,
+    # which also has the completions), or the fixed costs per sample
+    if estimate_cost
+        added = !isnothing(store) ? store_cost(store) - store_cost_before :
+                sum(get_count(cost_accs[l]) * get_mean(cost_accs[l]) - cost_sums_before[l] for l in 1:n_levels)
+    else
+        added = sum((current_counts[l] - counts_before[l]) * cost_per_level[l] for l in 1:n_levels)
+        cost_accs = [OnlineAccumulator(current_counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
     end
+    result = MLMCResult(names, accs, cost_accs; cost = warm_start_cost + added, warm_start_cost,
+        tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples)
+    if info_level > 0
+        println("Completed iterations: $(completed_iterations), converged: $(converged)")
+        show(stdout, MIME"text/plain"(), result)
+    end
+    return result
+end
 
-    return estimates, current_counts
+"""
+    mc_estimate_adaptive(level, qoi_functions, draw_parameters; level_name = nothing,
+                         warm_start = nothing, kwargs...) -> MLMCResult
+
+Adaptive Monte Carlo on `level`: samples until the estimated RMSE of the
+`variance_qoi` meets the tolerance. This is [`mlmc_estimate_adaptive`](@ref) with
+a single level, and takes the same keyword arguments, except that
+`iteration_cost_limit` defaults to `Inf`: each iteration adds all the samples
+the current variance estimate asks for.
+
+`warm_start` may be any [`MLMCResult`](@ref) that kept its samples: every
+stored sample with an evaluation of the level `level_name` is reused, e.g. the
+fine-level samples of an MLMC run (the top level of a hierarchy is evaluated on
+every sample of its corrections) or of a level probe, or an earlier Monte Carlo
+run. `level_name` defaults to the finest level of `warm_start`.
+"""
+function mc_estimate_adaptive(level::Function, qoi_functions::AbstractVector{<:Function}, draw_parameters::Function;
+        level_name = nothing, warm_start::Union{Nothing, MLMCResult} = nothing, iteration_cost_limit = Inf, kwargs...)
+    name = string(something(level_name, isnothing(warm_start) ? "level 1" : last(warm_start.names)))
+    return mlmc_estimate_adaptive(Function[level], qoi_functions, draw_parameters;
+        level_names = [name], warm_start, iteration_cost_limit, kwargs...)
 end
 
 """

@@ -14,29 +14,38 @@ level on a common set of parameter samples, with the status of each candidate.
 Fields:
 - `names`: candidate names; `fine` is the index of the reference level.
 - `levels`: the level functions (`nothing` for candidates that could not be built).
-- `values[i][s]`: QoI values of candidate `i` on sample `s`.
-- `costs[i][s]`: cost of candidate `i` on sample `s`.
-- `outputs[i][s]`: output of candidate `i` on sample `s` (empty unless the probe
-  keeps outputs), used for a `variance_qoi` in [`mlmc_warm_start`](@ref).
+- `store`: the [`SampleStore`](@ref) with the samples and the evaluations of the
+  candidates (by name) on them; it may hold the samples of a warm start too.
+- `samples`: the probe samples (indices in `store`): those with an evaluation of
+  the reference level, in order.
 - `status[i]`: `:active` (still sampled), `:discarded` (dropped because it is in
   no competitive hierarchy; its first samples are kept) or `:infeasible`
   (construction or evaluation failed, or a QoI was not finite).
 - `messages[i]`: why a candidate is infeasible or discarded.
-- `params`: the parameter samples.
+- `variance_qoi`: the variance QoI recorded with each evaluation (`nothing`: the
+  sum of the squared QoIs).
+- `start_cost`: cost of the warm start (spent before the probe), and
+  `start_store_cost` the part of it in `store` (to count it once).
 """
 mutable struct LevelProbe
     names::Vector{String}
     levels::Vector{Any}
     fine::Int
     qoi_functions::Vector{Function}
-    values::Vector{Vector{Vector{Float64}}}
-    costs::Vector{Vector{Float64}}
-    outputs::Vector{Vector{Any}}
-    keep_outputs::Bool
+    store::SampleStore
+    samples::Vector{Int}
     status::Vector{Symbol}
     messages::Vector{String}
-    params::Vector{Any}
+    variance_qoi::Any
+    start_cost::Float64
+    start_store_cost::Float64
 end
+
+# Probe samples candidate i was evaluated on
+_evaluated(probe::LevelProbe, i) = filter(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
+_nevaluated(probe::LevelProbe, i) = count(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
+_value(probe::LevelProbe, i, s) = sample_values(probe.store, probe.names[i], s)
+_cost(probe::LevelProbe, i, s) = sample_cost(probe.store, probe.names[i], s)
 
 _constructor_pairs(c::AbstractVector{<:Pair}) = [string(k) => v for (k, v) in c]
 _constructor_pairs(c::NamedTuple) = [string(k) => v for (k, v) in pairs(c)]
@@ -47,7 +56,8 @@ _constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
                  fine = last constructor, initial_samples = 8, batch_size = initial_samples,
                  max_samples = 32, max_levels = 4, ordering = :cost, objective = :worst,
                  prune_factor = n -> 1 + 2sqrt(2 / (n - 1)), max_cost_ratio = 1.0,
-                 stable_batches = 2, info_level = 1) -> LevelProbe
+                 stable_batches = 2, tolerance = nothing, bias_z = 2, variance_qoi = nothing,
+                 keep_outputs = true, warm_start = nothing, cache = nothing, info_level = 1) -> LevelProbe
 
 Probe which candidate levels give the cheapest MLMC hierarchy for the reference
 level `fine`.
@@ -85,13 +95,28 @@ reorder levels of the suggestion), and [`probe_levels!`](@ref) to continue
 sampling, for example after reactivating discarded levels with
 [`activate_levels!`](@ref).
 
-`max_levels`, `ordering` and `objective` are passed to `rank_hierarchies`.
+`max_levels`, `ordering`, `objective`, `tolerance` and `bias_z` are passed to
+`rank_hierarchies`. With a `tolerance` (the target RMSE, a number or one per
+QoI) the probe also considers hierarchies that end below the reference level,
+plain Monte Carlo on a coarse level included: a coarse level whose bias against
+the reference level is well below the tolerance can be enough on its own. The
+reference level is evaluated on every sample regardless, since the bias is
+measured against it.
 
 With `keep_outputs = true` the level outputs are stored as well as the QoI
-values, so that [`mlmc_warm_start`](@ref) can evaluate any `variance_qoi`.
+values, so that [`mlmc_result`](@ref) can evaluate any `variance_qoi`;
+otherwise the `variance_qoi` given here is recorded with every evaluation.
 With `cache = path` the probe is saved to `path` after every batch, and a probe
 already saved there is loaded and continued (up to `max_samples`) instead of
 started again; the constructors must have the same names.
+
+With `warm_start`, an [`MLMCResult`](@ref) of Monte Carlo or MLMC that kept its
+samples, the probe starts from its samples that have an evaluation of the
+reference level (matched by name): the reference evaluations are reused, and
+only the other candidates are evaluated on them (which needs the parameters of
+the samples). Evaluations of other candidates in the result are reused too.
+The cost of the result counts as cost of the probe (`probe_cost`), shown
+separately as `start_cost`.
 
 # Workflow
 1. `probe = probe_levels(setup, constructors, qoi_functions, draw_parameters; cache = path)`
@@ -99,9 +124,11 @@ started again; the constructors must have the same names.
    `hierarchy_statistics(probe, names)`, `activate_levels!` + `probe_levels!`.
 3. `names, levels = best_hierarchy(probe)` (or your own `names`, with
    `hierarchy_levels(probe, names)`).
-4. `warm = mlmc_warm_start(probe, names; variance_qoi)` and
-   `mlmc_estimate_adaptive(levels, qoi_functions, draw_parameters; warm_start = warm, variance_qoi, ...)`:
-   the probe samples, split among the levels, replace the warm-up.
+4. `start = mlmc_result(probe, names; variance_qoi)` and
+   `result = mlmc_estimate_adaptive(levels, qoi_functions, draw_parameters; warm_start = start, variance_qoi, ...)`:
+   the probe samples, split among the levels, replace the warm-up, and
+   `result.cost` includes the probe (`result.warm_start_cost`). `result` can
+   in turn be the `warm_start` of a further run, e.g. with a tighter tolerance.
 """
 function probe_levels(
     setup,
@@ -112,6 +139,8 @@ function probe_levels(
     initial_samples::Int = 8,
     info_level::Int = 1,
     keep_outputs::Bool = true,
+    variance_qoi = nothing,
+    warm_start::Union{Nothing, MLMCResult} = nothing,
     cache::Union{Nothing, AbstractString} = nothing,
     kwargs...,
 )
@@ -119,7 +148,9 @@ function probe_levels(
     names = first.(pairs_)
     if !isnothing(cache) && isfile(cache)
         probe = load_probe(cache; setup, constructors, qoi_functions)
-        info_level > 0 && @info "Level probe: continuing the cached probe in $cache ($(length(probe.params)) samples)"
+        probe.variance_qoi = variance_qoi
+        isnothing(warm_start) || @warn "Level probe: continuing the cached probe in $cache, warm_start is not used"
+        info_level > 0 && @info "Level probe: continuing the cached probe in $cache ($(length(probe.samples)) samples)"
         return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
     end
     n = length(names)
@@ -144,9 +175,21 @@ function probe_levels(
         info_level > 1 && @info "Level $name: $(status[i]) $(messages[i])"
     end
     isnothing(levels[fine_index]) && throw(ArgumentError("the fine level is not available for this setup"))
-    probe = LevelProbe(names, levels, fine_index, collect(qoi_functions),
-        [Vector{Float64}[] for _ in 1:n], [Float64[] for _ in 1:n], [Any[] for _ in 1:n], keep_outputs,
-        status, messages, Any[])
+    if isnothing(warm_start)
+        store = SampleStore(; keep_params = true, keep_outputs)
+    else
+        isnothing(warm_start.store) && throw(ArgumentError("warm_start kept no samples (keep_samples = false)"))
+        store = deepcopy(warm_start.store)
+        store.keep_outputs = keep_outputs
+    end
+    samples = filter(s -> has_evaluation(store, names[fine_index], s), 1:length(store))
+    if !isnothing(warm_start)
+        isempty(samples) && throw(ArgumentError(
+            "warm_start has no evaluations of the reference level $(names[fine_index]); its levels are $(warm_start.names)"))
+        info_level > 0 && @info "Level probe: starting from $(length(samples)) samples of the warm start with the reference level"
+    end
+    probe = LevelProbe(names, levels, fine_index, collect(qoi_functions), store, samples, status, messages,
+        variance_qoi, isnothing(warm_start) ? 0.0 : warm_start.cost, store_cost(store))
     return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
 end
 
@@ -171,41 +214,48 @@ function probe_levels!(
     prune_factor = n -> 1 + 2sqrt(2 / max(n - 1, 1)),
     max_cost_ratio::Real = 1.0,
     stable_batches::Union{Nothing, Int} = 2,
+    tolerance = nothing,
+    bias_z::Real = 2,
     info_level::Int = 1,
     cache::Union{Nothing, AbstractString} = nothing,
 )
     isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
-    # Catch up reactivated candidates on the existing samples
+    # Catch up reactivated candidates (and those of a warm start) on the existing samples
     for i in eachindex(probe.names)
         probe.status[i] == :active || continue
-        for s in (length(probe.values[i]) + 1):length(probe.params)
-            _evaluate!(probe, i, probe.params[s]) || break
+        for s in probe.samples
+            has_evaluation(probe.store, probe.names[i], s) && continue
+            _evaluate!(probe, i, s) || break
         end
     end
     _discard_costly!(probe, max_cost_ratio, info_level)
+    if length(probe.samples) >= max_samples
+        isnothing(cache) || save_probe(cache, probe)
+    end
     best_history = Vector{Vector{Int}}()
-    next = min(batch, max_samples - length(probe.params))
+    next = min(batch, max_samples - length(probe.samples))
     while next > 0
         for _ in 1:next
-            params = draw_parameters()
-            push!(probe.params, params)
+            s = add_sample!(probe.store, draw_parameters())
+            push!(probe.samples, s)
             # Evaluate the fine level first, so that a failure there stops the probe
             for i in vcat(probe.fine, setdiff(eachindex(probe.names), probe.fine))
                 probe.status[i] == :active || continue
-                ok = _evaluate!(probe, i, params)
+                ok = _evaluate!(probe, i, s)
                 if !ok && i == probe.fine
                     error("fine level failed: $(probe.messages[i])")
                 end
             end
             _discard_costly!(probe, max_cost_ratio, info_level)
         end
-        ns = length(probe.params)
+        ns = length(probe.samples)
         isnothing(cache) || save_probe(cache, probe)
-        ranking = rank_hierarchies(probe; max_levels, ordering, objective)
+        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z)
         isempty(ranking) && break
         best = ranking[1]
         factor = prune_factor isa Function ? prune_factor(ns) : prune_factor
-        keep = Set{Int}()
+        # The reference level stays: the bias of truncated hierarchies is measured against it
+        keep = Set{Int}(probe.fine)
         for h in ranking
             h.score >= best.score / factor || break
             union!(keep, h.levels)
@@ -239,23 +289,26 @@ end
 # reference level's, once both have two samples
 function _discard_costly!(probe::LevelProbe, max_cost_ratio, info_level)
     isfinite(max_cost_ratio) || return probe
-    length(probe.costs[probe.fine]) >= 2 || return probe
+    _nevaluated(probe, probe.fine) >= 2 || return probe
     c_fine = mean_cost(probe, probe.fine)
     for i in eachindex(probe.names)
-        (i == probe.fine || probe.status[i] != :active || length(probe.costs[i]) < 2) && continue
+        (i == probe.fine || probe.status[i] != :active) && continue
+        n = _nevaluated(probe, i)
+        n < 2 && continue
         ratio = mean_cost(probe, i) / c_fine
         if ratio >= max_cost_ratio
             probe.status[i] = :discarded
-            probe.messages[i] = "discarded after $(length(probe.costs[i])) samples: costs $(round(ratio, digits = 2))× the reference level"
+            probe.messages[i] = "discarded after $n samples: costs $(round(ratio, digits = 2))× the reference level"
             info_level > 0 && @info "Level probe: $(probe.names[i]) $(probe.messages[i])"
         end
     end
     return probe
 end
 
-# Evaluate candidate i on params and store the QoIs and cost. Returns false and
-# marks the candidate infeasible if the evaluation fails.
-function _evaluate!(probe::LevelProbe, i, params)
+# Evaluate candidate i on sample s and record the QoIs, variance QoI and cost.
+# Returns false and marks the candidate infeasible if the evaluation fails.
+function _evaluate!(probe::LevelProbe, i, s)
+    params = sample_params(probe.store, s)
     try
         t0 = time_ns()
         out = probe.levels[i](params)
@@ -265,14 +318,13 @@ function _evaluate!(probe::LevelProbe, i, params)
         end
         q = Float64[f(out) for f in probe.qoi_functions]
         all(isfinite, q) || error("non-finite QoI values $q")
-        push!(probe.values[i], q)
-        push!(probe.costs[i], cost)
-        probe.keep_outputs && push!(probe.outputs[i], out)
+        v = isnothing(probe.variance_qoi) ? sum(abs2, q) : Float64(probe.variance_qoi(out))
+        record!(probe.store, probe.names[i], s, q, v, cost, out)
         return true
     catch err
         err isa InterruptException && rethrow()
         probe.status[i] = :infeasible
-        probe.messages[i] = "evaluation failed on sample $(length(probe.values[i]) + 1): " * sprint(showerror, err)
+        probe.messages[i] = "evaluation failed on sample $s: " * sprint(showerror, err)
         return false
     end
 end
@@ -300,33 +352,50 @@ function _level_index(probe::LevelProbe, name)
     return i
 end
 
-# Candidate indices of a hierarchy, with the reference level appended if needed
+# Candidate indices of a hierarchy (coarsest first). It ends at the reference
+# level, or below it for a truncated hierarchy (biased towards its top level)
 function _hierarchy_indices(probe::LevelProbe, names)
     idx = [_level_index(probe, h) for h in names]
-    (isempty(idx) || idx[end] != probe.fine) && push!(idx, probe.fine)
+    isempty(idx) && throw(ArgumentError("empty hierarchy"))
     allunique(idx) || throw(ArgumentError("a level appears twice in $(probe.names[idx])"))
+    probe.fine in idx[1:(end - 1)] && throw(ArgumentError("the reference level can only be the top level"))
     return idx
 end
 
-mean_cost(probe::LevelProbe, i) = sum(probe.costs[i]) / length(probe.costs[i])
-
-_var(x) = length(x) < 2 ? 0.0 : (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
+function mean_cost(probe::LevelProbe, i)
+    ss = _evaluated(probe, i)
+    return sum(s -> _cost(probe, i, s), ss) / length(ss)
+end
 
 """
-    hierarchy_statistics(probe, hierarchy; objective = :worst)
+    hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, bias_z = 2)
 
 Statistics of the MLMC hierarchy `hierarchy` (candidate names or indices,
-coarsest first). The reference level is appended if it is not the last entry.
-Only the samples that all its levels share are used.
+coarsest first), estimated on the probe samples that all its levels and the
+reference level share. A hierarchy of one level is plain Monte Carlo on it.
+
+The hierarchy should end at the reference level. One that ends below it
+(truncated; plain Monte Carlo on a coarse level is the one-level case)
+estimates the mean of its top level, which is biased against the reference
+level by `δ = E[Q_top - Q_fine]`. For a target RMSE `ε` its variance must then
+be at most `ε² - δ²`, so its work is that of the untruncated case times
+`ε² / (ε² - δ²)`, and it is useless if `|δ| ≥ ε`. The bias is estimated from the
+probe samples, and taken as `|mean| + bias_z` standard errors to allow for the
+error of the estimate. Truncated hierarchies need a `tolerance` (a number, or
+one per QoI, `Inf` for QoIs without a target); without one their speed-up is
+`NaN`.
 
 Returns a named tuple with
-- `levels`, `names`, `samples`;
+- `levels`, `names`, `samples`, `top` (index of the top level);
 - `costs[l]`: cost of a sample on level `l` (both levels of the pair for `l > 1`);
 - `variances[l, j]`: variance of QoI `j` on the first level and of its
   corrections `Q_l - Q_{l-1}` on the others;
-- `bias[l, j]`: mean of `Q_l - Q_fine` (only a diagnostic: the MLMC estimator is
-  unbiased with respect to the reference level);
-- `work[j]`: the MLMC work `(Σ_l sqrt(V_lj C_l))²` per unit squared tolerance;
+- `bias[l, j]`: mean of `Q_l - Q_fine`;
+- `bias_bound[j]`: the bias of the estimator used for the work: 0 if the
+  hierarchy ends at the reference level, `|bias[end, j]| + bias_z · se`
+  otherwise;
+- `work[j]`: the MLMC work `(Σ_l sqrt(V_lj C_l))²` per unit squared tolerance,
+  times `ε² / (ε² - δ²)` for a truncated hierarchy (`Inf` if `δ ≥ ε`);
 - `speedup[j]`: work of plain Monte Carlo on the reference level, `V_fj C_fine`,
   over `work[j]`;
 - `score`: the speed-ups combined by `objective`: `:worst` (the smallest, i.e. the
@@ -334,16 +403,24 @@ Returns a named tuple with
   standard deviation), `:mean` (geometric mean), or a function of the speed-up
   vector. QoIs without variance on the reference level are left out.
 """
-function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst)
+function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing, bias_z::Real = 2)
     idx = _hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
-    ns = minimum(i -> length(probe.values[i]), idx)
-    nq = length(probe.values[probe.fine][1])
-    Q(i, j) = [probe.values[i][s][j] for s in 1:ns]
-    c = [sum(probe.costs[i][1:ns]) / ns for i in idx]
+    needed = union(idx, [probe.fine])
+    S = filter(s -> all(i -> has_evaluation(probe.store, probe.names[i], s), needed), probe.samples)
+    ns = length(S)
+    ns >= 2 || throw(ArgumentError("the levels $(probe.names[needed]) share $ns probe samples, need at least 2"))
+    nq = length(_value(probe, probe.fine, first(S)))
+    Q(i, j) = [_value(probe, i, s)[j] for s in S]
+    c = [sum(s -> _cost(probe, i, s), S) / ns for i in idx]
+    c_fine = sum(s -> _cost(probe, probe.fine, s), S) / ns
     costs = [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
     variances = zeros(length(idx), nq)
     bias = zeros(length(idx), nq)
+    bias_bound = zeros(nq)
+    truncated = idx[end] != probe.fine
+    tol = isnothing(tolerance) ? fill(NaN, nq) : tolerance isa Real ? fill(Float64(tolerance), nq) : Float64.(tolerance)
+    length(tol) == nq || throw(ArgumentError("tolerance must be a number or have one entry per QoI"))
     for j in 1:nq
         qf = Q(probe.fine, j)
         for (l, i) in enumerate(idx)
@@ -351,50 +428,61 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst)
             variances[l, j] = l == 1 ? _var(q) : _var(q .- Q(idx[l - 1], j))
             bias[l, j] = sum(q .- qf) / ns
         end
+        if truncated
+            bias_bound[j] = abs(bias[end, j]) + bias_z * sqrt(_var(Q(idx[end], j) .- qf) / ns)
+        end
     end
     work = [sum(sqrt.(variances[:, j] .* costs))^2 for j in 1:nq]
+    if truncated
+        for j in 1:nq
+            ε = tol[j]
+            work[j] = isnan(ε) ? NaN : isinf(ε) ? work[j] : bias_bound[j] >= ε ? Inf : work[j] * ε^2 / (ε^2 - bias_bound[j]^2)
+        end
+    end
     vf = [_var(Q(probe.fine, j)) for j in 1:nq]
-    speedup = [vf[j] > 0 ? vf[j] * c[end] / max(work[j], eps()) : NaN for j in 1:nq]
-    s = filter(isfinite, speedup)
+    speedup = [vf[j] > 0 ? vf[j] * c_fine / max(work[j], eps()) : NaN for j in 1:nq]
+    s = filter(!isnan, speedup)
     score = isempty(s) ? NaN :
         objective === :worst ? minimum(s) :
-        objective === :mean ? exp(sum(log, s) / length(s)) :
+        objective === :mean ? exp(sum(log, max.(s, eps())) / length(s)) :
         objective isa Function ? objective(speedup) :
         throw(ArgumentError("objective must be :worst, :mean or a function"))
-    return (levels = idx, names = probe.names[idx], samples = ns, costs = costs,
-        variances = variances, bias = bias, work = work, speedup = speedup, score = score)
+    return (levels = idx, names = probe.names[idx], samples = ns, top = idx[end], costs = costs,
+        variances = variances, bias = bias, bias_bound = bias_bound, work = work, speedup = speedup, score = score)
 end
 
 """
     rank_hierarchies(probe; max_levels = 4, ordering = :cost, objective = :worst,
-                     include_discarded = false)
+                     include_discarded = false, tolerance = nothing, bias_z = 2)
 
-All hierarchies of at most `max_levels` levels that end at the reference level,
-built from the active candidates (and the discarded ones if
-`include_discarded`), sorted by decreasing score (see
-[`hierarchy_statistics`](@ref)). With `ordering = :cost` the levels of a
-hierarchy are ordered by increasing mean cost; with `ordering = :any` every
-ordering is tried.
+All hierarchies of at most `max_levels` levels built from the active
+candidates (and the discarded ones if `include_discarded`), sorted by
+decreasing score (see [`hierarchy_statistics`](@ref)). They end at the
+reference level; with a `tolerance` also below it (truncated hierarchies,
+including plain Monte Carlo on each coarse level), whose bias against the
+reference level then counts in their work. With `ordering = :cost` the levels
+of a hierarchy are ordered by increasing mean cost; with `ordering = :any`
+every ordering is tried. Plain Monte Carlo on the reference level is always
+included.
 """
 function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symbol = :cost,
-        objective = :worst, include_discarded::Bool = false)
+        objective = :worst, include_discarded::Bool = false, tolerance = nothing, bias_z::Real = 2)
     ok = include_discarded ? (s -> s != :infeasible) : (s -> s == :active)
-    cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && !isempty(probe.values[i])]
+    cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && _nevaluated(probe, i) > 0]
     sort!(cand, by = i -> mean_cost(probe, i))
-    sequences = Vector{Vector{Int}}([Int[]])
-    for k in 1:min(max_levels - 1, length(cand))
-        for subset in _combinations(cand, k)
-            if ordering === :cost
-                push!(sequences, subset)
-            elseif ordering === :any
-                append!(sequences, _permutations(subset))
-            else
-                throw(ArgumentError("ordering must be :cost or :any"))
-            end
+    orderings(subset) = ordering === :cost ? [subset] : ordering === :any ? _permutations(subset) :
+        throw(ArgumentError("ordering must be :cost or :any"))
+    sequences = Vector{Vector{Int}}([[probe.fine]])
+    for k in 1:min(max_levels - 1, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
+        push!(sequences, vcat(seq, probe.fine))
+    end
+    if !isnothing(tolerance)
+        for k in 1:min(max_levels, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
+            push!(sequences, seq)
         end
     end
-    ranking = [hierarchy_statistics(probe, seq; objective) for seq in sequences]
-    filter!(h -> isfinite(h.score), ranking)
+    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z) for seq in sequences]
+    filter!(h -> !isnan(h.score), ranking)
     sort!(ranking, by = h -> -h.score)
     return ranking
 end
@@ -414,9 +502,11 @@ end
 """
     best_hierarchy(probe; kwargs...) -> (names, levels)
 
-Names and level functions of the best hierarchy of `probe` (coarsest first,
-ending at the reference level), ready for [`mlmc_estimate_adaptive`](@ref).
-Keyword arguments are passed to [`rank_hierarchies`](@ref).
+Names and level functions of the best hierarchy of `probe` (coarsest first),
+ready for [`mlmc_estimate_adaptive`](@ref) (or [`mc_estimate_adaptive`](@ref)
+for a single level). Keyword arguments are passed to
+[`rank_hierarchies`](@ref); with a `tolerance` the best hierarchy may end below
+the reference level (see [`hierarchy_statistics`](@ref) for its bias).
 """
 function best_hierarchy(probe::LevelProbe; kwargs...)
     best = first(rank_hierarchies(probe; kwargs...))
@@ -426,8 +516,7 @@ end
 """
     hierarchy_levels(probe, names) -> Vector{Function}
 
-Level functions of the candidates `names` (the reference level is appended if
-it is not the last).
+Level functions of the candidates `names`.
 """
 function hierarchy_levels(probe::LevelProbe, names)
     idx = _hierarchy_indices(probe, names)
@@ -439,14 +528,14 @@ end
 """
     save_probe(path, probe)
 
-Save the data of a [`LevelProbe`](@ref) (names, status, QoI values, costs,
-outputs and parameter samples) with `Serialization`. The level and QoI
-functions are not saved; [`load_probe`](@ref) rebuilds them.
+Save the data of a [`LevelProbe`](@ref) (names, status, the sample store) with
+`Serialization`. The level and QoI functions are not saved; [`load_probe`](@ref)
+rebuilds them.
 """
 function save_probe(path::AbstractString, probe::LevelProbe)
-    data = (names = probe.names, fine = probe.fine, values = probe.values, costs = probe.costs,
-        outputs = probe.outputs, keep_outputs = probe.keep_outputs, status = probe.status,
-        messages = probe.messages, params = probe.params)
+    data = (format = 2, names = probe.names, fine = probe.fine, store = probe.store, samples = probe.samples,
+        status = probe.status, messages = probe.messages, start_cost = probe.start_cost,
+        start_store_cost = probe.start_store_cost)
     mkpath(dirname(abspath(path)))
     tmp = path * ".tmp"
     Serialization.serialize(tmp, data)
@@ -462,7 +551,8 @@ Load a probe saved with [`save_probe`](@ref). With `setup` and `constructors`
 candidates that are not infeasible are built again, so the probe can be
 continued with [`probe_levels!`](@ref) and its levels used for MLMC. Without
 them the probe holds only data: enough for ranking, statistics and
-[`mlmc_warm_start`](@ref).
+[`mlmc_result`](@ref). Probes saved before the sample store (per-candidate
+arrays) are converted; their variance QoI is the sum of the squared QoIs.
 """
 function load_probe(path::AbstractString; setup = nothing, constructors = nothing, qoi_functions = Function[])
     d = Serialization.deserialize(path)
@@ -476,29 +566,36 @@ function load_probe(path::AbstractString; setup = nothing, constructors = nothin
             levels[i] = c(setup)
         end
     end
-    return LevelProbe(d.names, levels, d.fine, collect(qoi_functions), d.values, d.costs, d.outputs,
-        d.keep_outputs, d.status, d.messages, d.params)
+    if haskey(d, :store)
+        store, samples, start_cost, start_store_cost = d.store, d.samples, d.start_cost, d.start_store_cost
+    else
+        # Per-candidate arrays: candidate i on samples 1:length(values[i])
+        store = SampleStore(; keep_params = true, keep_outputs = d.keep_outputs)
+        foreach(p -> add_sample!(store, p), d.params)
+        for (i, name) in enumerate(d.names), s in eachindex(d.values[i])
+            out = d.keep_outputs && length(d.outputs[i]) >= s ? d.outputs[i][s] : nothing
+            record!(store, name, s, d.values[i][s], sum(abs2, d.values[i][s]), d.costs[i][s], out)
+        end
+        samples, start_cost, start_store_cost = collect(1:length(d.params)), 0.0, 0.0
+    end
+    return LevelProbe(d.names, levels, d.fine, collect(qoi_functions), store, samples, d.status, d.messages,
+        nothing, start_cost, start_store_cost)
 end
 
 """
-    MLMCWarmStart
+    mlmc_result(probe, names; variance_qoi = nothing, split = :equal) -> MLMCResult
 
-Statistics of the MLMC levels from earlier samples, for the `warm_start`
-keyword of [`mlmc_estimate_adaptive`](@ref): per level the accumulators of the
-QoIs (level 1) or QoI corrections (levels 2+) followed by that of the
-`variance_qoi`, and the accumulator of the level cost (both levels of a pair).
-"""
-struct MLMCWarmStart
-    names::Vector{String}
-    accs::Vector{Vector{OnlineAccumulator}}
-    costs::Vector{OnlineAccumulator}
-end
+The MLMC estimator on the hierarchy `names` (coarsest first; one level for
+plain Monte Carlo) that the probe samples give, as an [`MLMCResult`](@ref) like
+that of [`mlmc_estimate_adaptive`](@ref). Pass it as `warm_start` to
+`mlmc_estimate_adaptive` (or `mc_estimate_adaptive`) to continue from the probe
+samples instead of a warm-up. Stored samples from the probe's own warm start
+that fit a level of the hierarchy are used too.
 
-"""
-    mlmc_warm_start(probe, names; variance_qoi = nothing, split = :equal) -> MLMCWarmStart
-
-Turn the probe samples into the starting statistics of an MLMC run on the
-hierarchy `names` (the reference level is appended if it is not the last).
+Its `cost` is the whole cost of the probe ([`probe_cost`](@ref)): every
+candidate on every sample, not only the samples the estimator uses, since that
+is what was spent to get here. A run started from it reports this as its
+`warm_start_cost`.
 
 In the probe every level was evaluated on the same samples, but the levels of
 an MLMC estimator need independent samples. The common samples are therefore
@@ -510,73 +607,48 @@ of the `variance_qoi` estimated from all probe samples, with at least 2 per
 level. The costs use all the samples, since they need no independence.
 
 `variance_qoi` is a function of the level output, as in
-[`mlmc_estimate_adaptive`](@ref), and needs a probe that kept its outputs; the
-default is the sum of the squared QoIs.
+[`mlmc_estimate_adaptive`](@ref), and needs a probe that kept its outputs;
+without it the variance QoI recorded by the probe is used (its `variance_qoi`,
+or the sum of the squared QoIs).
 """
-function mlmc_warm_start(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal)
+function mlmc_result(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal)
     idx = _hierarchy_indices(probe, names)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     L = length(idx)
-    ns = minimum(i -> length(probe.values[i]), idx)
+    ns = count(s -> all(i -> has_evaluation(probe.store, probe.names[i], s), idx), probe.samples)
     ns >= 2L || throw(ArgumentError("need at least $(2L) common samples for $L levels, the probe has $ns"))
-    vq = if isnothing(variance_qoi)
-        (i, s) -> sum(abs2, probe.values[i][s])
-    else
-        all(i -> length(probe.outputs[i]) >= ns, idx) ||
-            throw(ArgumentError("variance_qoi needs the level outputs; probe with keep_outputs = true"))
-        (i, s) -> Float64(variance_qoi(probe.outputs[i][s]))
+    if !isnothing(variance_qoi) && !probe.store.keep_outputs
+        throw(ArgumentError("variance_qoi needs the level outputs; probe with keep_outputs = true, or give the probe the variance_qoi"))
     end
-    nq = length(probe.values[probe.fine][1])
-    contribution(l, s, j) = l == 1 ? probe.values[idx[1]][s][j] : probe.values[idx[l]][s][j] - probe.values[idx[l - 1]][s][j]
-    vcontribution(l, s) = l == 1 ? vq(idx[1], s) : vq(idx[l], s) - vq(idx[l - 1], s)
-    pair_cost(l, s) = probe.costs[idx[l]][s] + (l == 1 ? 0.0 : probe.costs[idx[l - 1]][s])
-
-    assign = if split === :equal
-        [mod1(s, L) for s in 1:ns]
-    elseif split === :optimal
-        V = [_var([vcontribution(l, s) for s in 1:ns]) for l in 1:L]
-        C = [sum(pair_cost(l, s) for s in 1:ns) / ns for l in 1:L]
-        w = sqrt.(max.(V, eps()) ./ C)
-        n = fill(2, L)
-        extra = ns - 2L
-        share = w ./ sum(w) .* extra
-        n .+= floor.(Int, share)
-        rest = ns - sum(n)
-        for l in sortperm(share .- floor.(share), rev = true)[1:rest]
-            n[l] += 1
-        end
-        reduce(vcat, [fill(l, n[l]) for l in 1:L])
-    else
-        throw(ArgumentError("split must be :equal or :optimal"))
-    end
-
-    accs = [[OnlineAccumulator() for _ in 1:(nq + 1)] for _ in 1:L]
-    costs = [OnlineAccumulator() for _ in 1:L]
-    for s in 1:ns
-        l = assign[s]
-        for j in 1:nq
-            update!(accs[l][j], contribution(l, s, j))
-        end
-        update!(accs[l][nq + 1], vcontribution(l, s))
-        for k in 1:L
-            update!(costs[k], pair_cost(k, s))
-        end
-    end
-    return MLMCWarmStart(probe.names[idx], accs, costs)
+    return MLMCResult(deepcopy(probe.store), probe.names[idx]; split, variance_qoi, cost = probe_cost(probe))
 end
 
+"""
+    probe_cost(probe)
+
+Total cost of the probe: the sum of the costs of all evaluations of all
+candidates, discarded ones included, and the cost of the warm start it was
+started from (`probe.start_cost`).
+"""
+probe_cost(probe::LevelProbe) = probe.start_cost + store_cost(probe.store) - probe.start_store_cost
+
 function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, objective = :worst)
-    nq = isempty(probe.values[probe.fine]) ? 0 : length(probe.values[probe.fine][1])
-    println(io, "LevelProbe: $(length(probe.names)) candidate levels, $(length(probe.params)) samples, $nq QoIs, reference $(probe.names[probe.fine])")
-    rows = Matrix{Any}(undef, length(probe.names), 5)
+    ns = length(probe.samples)
+    nq = ns == 0 ? 0 : length(_value(probe, probe.fine, first(probe.samples)))
+    start = probe.start_cost > 0 ? " (warm start $(round(probe.start_cost, sigdigits = 4)))" : ""
+    println(io, "LevelProbe: $(length(probe.names)) candidate levels, $ns samples, $nq QoIs, reference $(probe.names[probe.fine]), ",
+        "total cost $(round(probe_cost(probe), sigdigits = 4))$start")
+    rows = Matrix{Any}(undef, length(probe.names), 6)
     for i in eachindex(probe.names)
+        ss = _evaluated(probe, i)
         rows[i, 1] = probe.names[i]
         rows[i, 2] = probe.status[i]
-        rows[i, 3] = length(probe.values[i])
-        rows[i, 4] = isempty(probe.costs[i]) ? "" : round(mean_cost(probe, i), sigdigits = 3)
-        rows[i, 5] = probe.messages[i]
+        rows[i, 3] = length(ss)
+        rows[i, 4] = isempty(ss) ? "" : round(mean_cost(probe, i), sigdigits = 3)
+        rows[i, 5] = round(sum((_cost(probe, i, s) for s in ss); init = 0.0), sigdigits = 3)
+        rows[i, 6] = probe.messages[i]
     end
-    PrettyTables.pretty_table(io, rows; column_labels = ["Level", "Status", "Samples", "Mean cost", "Note"],
+    PrettyTables.pretty_table(io, rows; column_labels = ["Level", "Status", "Samples", "Mean cost", "Total cost", "Note"],
         alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
     ranking = rank_hierarchies(probe; objective)
     isempty(ranking) && return
@@ -592,4 +664,4 @@ function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, 
         alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
 end
 
-Base.show(io::IO, probe::LevelProbe) = print(io, "LevelProbe($(length(probe.names)) levels, $(length(probe.params)) samples)")
+Base.show(io::IO, probe::LevelProbe) = print(io, "LevelProbe($(length(probe.names)) levels, $(length(probe.samples)) samples)")
