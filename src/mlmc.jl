@@ -563,7 +563,8 @@ so new batches are merged without reprocessing earlier data.
 - `parallel::Bool = false`: Thread samples within each level.
 - `max_iterations::Int = 20`: Safety limit on refinement iterations.
 - `info_level::Int = 1`: Print MLMC progress summaries when `> 0`, including
-    warmup and per-iteration statistics.
+    warmup and per-iteration statistics. The cost per level shown is the one the
+    allocation uses: that of a new sample of the level, `draw_cost` included.
 - `warm_start = nothing`: An [`MLMCResult`](@ref) to start from, and only levels
     with fewer than `min_samples` samples get warm-up samples, so
     `initial_samples` is not used. Its `cost` becomes the `warm_start_cost` of
@@ -901,7 +902,7 @@ function mlmc_estimate_adaptive(
         estimate_now = [sum(get_mean(accs[l][j]) for l in 1:n_levels) for j in 1:n_qois]
         qoi_scale = max(n_qois == 1 ? abs(estimate_now[1]) : sqrt(sum(abs2, estimate_now)), eps(Float64))
         effective_tolerance = ismissing(tolerance) ? Float64(relative_tolerance) * qoi_scale : Float64(tolerance)
-        info_level > 0 && mlmc_print_iteration_summary("Warmup", _counts(), Float64.(cost_per_level), accs, n_qois,
+        info_level > 0 && mlmc_print_iteration_summary("Warmup", _counts(), _allocation_costs(), accs, n_qois,
             zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
 
         converged = false
@@ -934,10 +935,10 @@ function mlmc_estimate_adaptive(
                 break
             end
             _draw_nested!(new)
-            info_level > 0 && mlmc_print_iteration_summary("Iteration $iter", _counts(), Float64.(cost_per_level), accs,
+            info_level > 0 && mlmc_print_iteration_summary("Iteration $iter", _counts(), _allocation_costs(), accs,
                 n_qois, requested, new; rmse = _rmse())
         end
-        info_level > 0 && mlmc_print_iteration_summary("Final", _counts(), Float64.(cost_per_level), accs, n_qois,
+        info_level > 0 && mlmc_print_iteration_summary("Final", _counts(), _allocation_costs(), accs, n_qois,
             zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
         if estimate_cost
             added = store_cost(store) - store_cost_before
@@ -999,7 +1000,7 @@ function mlmc_estimate_adaptive(
         mlmc_print_iteration_summary(
             "Warmup",
             current_counts,
-            Float64.(cost_per_level),
+            _allocation_costs(),
             accs,
             n_qois,
             zeros(Int, n_levels),
@@ -1058,7 +1059,7 @@ function mlmc_estimate_adaptive(
         end
 
         if info_level > 0
-            mlmc_print_iteration_summary("Iteration $iter", current_counts, Float64.(cost_per_level), accs, n_qois, requested, needed)
+            mlmc_print_iteration_summary("Iteration $iter", current_counts, _allocation_costs(), accs, n_qois, requested, needed)
         end
     end
 
@@ -1066,7 +1067,7 @@ function mlmc_estimate_adaptive(
         mlmc_print_iteration_summary(
             "Final",
             current_counts,
-            Float64.(cost_per_level),
+            _allocation_costs(),
             accs,
             n_qois,
             zeros(Int, n_levels),
