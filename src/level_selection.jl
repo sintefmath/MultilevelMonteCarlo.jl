@@ -26,8 +26,10 @@ Fields:
   sum of the squared QoIs).
 - `start_cost`: cost of the warm start (spent before the probe), and
   `start_store_cost` the part of it in `store` (to count it once).
+- `drawn_cost`: the `draw_cost` of the samples the probe drew (see
+  [`probe_levels`](@ref)), part of [`probe_cost`](@ref).
 - `ranking`: the settings the probe ranks hierarchies with (`max_levels`,
-  `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`, `nested`), from the
+  `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`, `nested`, `draw_cost`), from the
   last call of [`probe_levels!`](@ref); the printed probe ranks with them too.
 """
 mutable struct LevelProbe
@@ -42,6 +44,7 @@ mutable struct LevelProbe
     variance_qoi::Any
     start_cost::Float64
     start_store_cost::Float64
+    drawn_cost::Float64
     ranking::NamedTuple
 end
 
@@ -100,8 +103,8 @@ reorder levels of the suggestion), and [`probe_levels!`](@ref) to continue
 sampling, for example after reactivating discarded levels with
 [`activate_levels!`](@ref).
 
-`max_levels`, `ordering`, `objective`, `tolerance`, `bias_z`, `scaled` and
-`nested` are passed to `rank_hierarchies`; with `scaled = true` the hierarchies
+`max_levels`, `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`,
+`nested` and `draw_cost` are passed to `rank_hierarchies`; with `scaled = true` the hierarchies
 are scored with scaled corrections, with `nested = true` for an estimator whose
 levels share samples (see [`hierarchy_statistics`](@ref)). With a `tolerance` (the target RMSE, a number or one per
 QoI) the probe also considers hierarchies that end below the reference level,
@@ -109,6 +112,14 @@ plain Monte Carlo on a coarse level included: a coarse level whose bias against
 the reference level is well below the tolerance can be enough on its own. The
 reference level is evaluated on every sample regardless, since the bias is
 measured against it.
+
+`draw_cost` is the cost of drawing a sample that all levels evaluated on it
+share and that is not part of their own costs, e.g. a random field that every
+level upscales: in the probe the candidates share one draw per sample, but in
+MLMC every new sample pays for it, which makes cheap levels dearer than their
+own cost says. It is added to the costs in the ranking (see
+[`hierarchy_statistics`](@ref)) and, for the samples the probe draws, to
+[`probe_cost`](@ref). Pass the same value to `mlmc_estimate_adaptive`.
 
 With `keep_outputs = true` the level outputs are stored as well as the QoI
 values, so that [`mlmc_result`](@ref) can evaluate any `variance_qoi`;
@@ -197,7 +208,7 @@ function probe_levels(
         info_level > 0 && @info "Level probe: starting from $(length(samples)) samples of the warm start with the reference level"
     end
     probe = LevelProbe(names, levels, fine_index, collect(qoi_functions), store, samples, status, messages,
-        variance_qoi, isnothing(warm_start) ? 0.0 : warm_start.cost, store_cost(store), (;))
+        variance_qoi, isnothing(warm_start) ? 0.0 : warm_start.cost, store_cost(store), 0.0, (;))
     return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
 end
 
@@ -226,11 +237,13 @@ function probe_levels!(
     bias_z::Real = 2,
     scaled::Bool = false,
     nested::Bool = false,
+    draw_cost::Real = 0.0,
     info_level::Int = 1,
     cache::Union{Nothing, AbstractString} = nothing,
 )
     isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
-    probe.ranking = (; max_levels, ordering, objective, tolerance, bias_z, scaled, nested)
+    draw_cost >= 0 || throw(ArgumentError("draw_cost must be non-negative"))
+    probe.ranking = (; max_levels, ordering, objective, tolerance, bias_z, scaled, nested, draw_cost = Float64(draw_cost))
     # Catch up reactivated candidates (and those of a warm start) on the existing samples
     for i in eachindex(probe.names)
         probe.status[i] == :active || continue
@@ -249,6 +262,7 @@ function probe_levels!(
         for _ in 1:next
             s = add_sample!(probe.store, draw_parameters())
             push!(probe.samples, s)
+            probe.drawn_cost += draw_cost
             # Evaluate the fine level first, so that a failure there stops the probe
             for i in vcat(probe.fine, setdiff(eachindex(probe.names), probe.fine))
                 probe.status[i] == :active || continue
@@ -261,7 +275,7 @@ function probe_levels!(
         end
         ns = length(probe.samples)
         isnothing(cache) || save_probe(cache, probe)
-        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z, scaled, nested)
+        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z, scaled, nested, draw_cost)
         isempty(ranking) && break
         best = ranking[1]
         factor = prune_factor isa Function ? prune_factor(ns) : prune_factor
@@ -381,7 +395,7 @@ end
 
 """
     hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, bias_z = 2, scaled = false,
-                         nested = false)
+                         nested = false, draw_cost = 0)
 
 Statistics of the MLMC hierarchy `hierarchy` (candidate names or indices,
 coarsest first), estimated on the probe samples that all its levels and the
@@ -413,7 +427,9 @@ allocation.
 Returns a named tuple with
 - `levels`, `names`, `samples`, `top` (index of the top level);
 - `weights[l, j]`: the level weights (all 1 unless `scaled`);
-- `costs[l]`: cost of a sample on level `l` (both levels of the pair for `l > 1`);
+- `costs[l]`: cost of a sample on level `l` (both levels of the pair for `l > 1`),
+  with `draw_cost` (the draw shared by the levels of a sample) added: to
+  every level, or with `nested` to the first level, which every sample includes;
 - `variances[l, j]`: variance of QoI `j` on the first level and of its
   corrections `Q_l - Q_{l-1}` on the others (weighted if `scaled`);
 - `bias[l, j]`: mean of `Q_l - Q_fine`;
@@ -430,7 +446,7 @@ Returns a named tuple with
   vector. QoIs without variance on the reference level are left out.
 """
 function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing, bias_z::Real = 2,
-        scaled::Bool = false, nested::Bool = false)
+        scaled::Bool = false, nested::Bool = false, draw_cost::Real = 0.0)
     idx = _hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     needed = union(idx, [probe.fine])
@@ -440,8 +456,9 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
     nq = length(_value(probe, probe.fine, first(S)))
     Q(i, j) = [_value(probe, i, s)[j] for s in S]
     c = [sum(s -> _cost(probe, i, s), S) / ns for i in idx]
-    c_fine = sum(s -> _cost(probe, probe.fine, s), S) / ns
-    costs = nested ? c : [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
+    c_fine = sum(s -> _cost(probe, probe.fine, s), S) / ns + draw_cost
+    costs = nested ? copy(c) : [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
+    nested ? (costs[1] += draw_cost) : (costs .+= draw_cost)
     L = length(idx)
     weights = ones(L, nq)
     if scaled && L > 1
@@ -491,7 +508,8 @@ end
 
 """
     rank_hierarchies(probe; max_levels = 4, ordering = :cost, objective = :worst,
-                     include_discarded = false, tolerance = nothing, bias_z = 2, scaled = false)
+                     include_discarded = false, tolerance = nothing, bias_z = 2, scaled = false,
+                     nested = false, draw_cost = 0)
 
 All hierarchies of at most `max_levels` levels built from the active
 candidates (and the discarded ones if `include_discarded`), sorted by
@@ -506,7 +524,7 @@ with `nested = true` for levels that share samples.
 """
 function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symbol = :cost,
         objective = :worst, include_discarded::Bool = false, tolerance = nothing, bias_z::Real = 2, scaled::Bool = false,
-        nested::Bool = false)
+        nested::Bool = false, draw_cost::Real = 0.0)
     ok = include_discarded ? (s -> s != :infeasible) : (s -> s == :active)
     cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && _nevaluated(probe, i) > 0]
     sort!(cand, by = i -> mean_cost(probe, i))
@@ -521,7 +539,7 @@ function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symb
             push!(sequences, seq)
         end
     end
-    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z, scaled, nested) for seq in sequences]
+    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z, scaled, nested, draw_cost) for seq in sequences]
     filter!(h -> !isnan(h.score), ranking)
     sort!(ranking, by = h -> -h.score)
     return ranking
@@ -575,7 +593,7 @@ rebuilds them.
 function save_probe(path::AbstractString, probe::LevelProbe)
     data = (format = 2, names = probe.names, fine = probe.fine, store = probe.store, samples = probe.samples,
         status = probe.status, messages = probe.messages, start_cost = probe.start_cost,
-        start_store_cost = probe.start_store_cost, ranking = _saved_ranking(probe.ranking))
+        start_store_cost = probe.start_store_cost, drawn_cost = probe.drawn_cost, ranking = _saved_ranking(probe.ranking))
     mkpath(dirname(abspath(path)))
     tmp = path * ".tmp"
     Serialization.serialize(tmp, data)
@@ -619,8 +637,9 @@ function load_probe(path::AbstractString; setup = nothing, constructors = nothin
         samples, start_cost, start_store_cost = collect(1:length(d.params)), 0.0, 0.0
     end
     ranking = haskey(d, :ranking) ? d.ranking : (;)
+    drawn_cost = haskey(d, :drawn_cost) ? d.drawn_cost : 0.0
     return LevelProbe(d.names, levels, d.fine, collect(qoi_functions), store, samples, d.status, d.messages,
-        nothing, start_cost, start_store_cost, ranking)
+        nothing, start_cost, start_store_cost, drawn_cost, ranking)
 end
 
 # Ranking settings to save: a function objective (often a closure in a script)
@@ -688,9 +707,10 @@ end
 
 Total cost of the probe: the sum of the costs of all evaluations of all
 candidates, discarded ones included, and the cost of the warm start it was
-started from (`probe.start_cost`).
+started from (`probe.start_cost`), and the `draw_cost` of the samples it drew
+(`probe.drawn_cost`).
 """
-probe_cost(probe::LevelProbe) = probe.start_cost + store_cost(probe.store) - probe.start_store_cost
+probe_cost(probe::LevelProbe) = probe.start_cost + store_cost(probe.store) - probe.start_store_cost + probe.drawn_cost
 
 function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, kwargs...)
     ns = length(probe.samples)
@@ -730,6 +750,8 @@ function _describe_ranking(r)
     parts = ["objective " * (obj isa Symbol ? string(obj) : "custom")]
     push!(parts, get(r, :scaled, false) ? "scaled" : "unscaled")
     push!(parts, get(r, :nested, false) ? "nested" : "independent levels")
+    sc = get(r, :draw_cost, 0.0)
+    sc > 0 && push!(parts, "draw cost $(round(sc, sigdigits = 3))")
     tol = get(r, :tolerance, nothing)
     isnothing(tol) || push!(parts, "tolerance " * string(tol isa Real ? round(tol, sigdigits = 3) : round.(tol, sigdigits = 3)))
     return join(parts, ", ")

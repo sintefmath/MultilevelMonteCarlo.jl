@@ -454,3 +454,44 @@ end
     @test_throws ArgumentError mlmc_estimate_adaptive(levels, qois, draw; tolerance = 0.1, info_level = 0,
         nested = true, keep_samples = false)
 end
+
+@testset "Shared draw cost" begin
+    rng = MersenneTwister(11)
+    draw() = randn(rng, 2)
+    qf(p) = sin(p[1]) + p[2]
+    coarse = setup -> (p -> ([qf(p) + 0.1p[1]^2], 1.0))
+    fine = setup -> (p -> ([qf(p)], 100.0))
+    qois = Function[out -> out[1]]
+    probe = probe_levels(nothing, ["c" => coarse, "fine" => fine], qois, draw; initial_samples = 16,
+        max_samples = 16, prune_factor = Inf, draw_cost = 10.0, info_level = 0)
+    # The probe pays the draw once per sample
+    @test probe.drawn_cost ≈ 160
+    @test probe_cost(probe) ≈ 16 * 101 + 160
+    @test probe.ranking.draw_cost == 10
+    @test occursin("draw cost 10", sprint(show, MIME"text/plain"(), probe))
+    # The draw is added to every level, or once (to the first level) with nested samples
+    plain = hierarchy_statistics(probe, ["c", "fine"])
+    shared = hierarchy_statistics(probe, ["c", "fine"]; draw_cost = 10)
+    @test shared.costs ≈ plain.costs .+ 10
+    nested = hierarchy_statistics(probe, ["c", "fine"]; nested = true, draw_cost = 10)
+    @test nested.costs ≈ [11.0, 100.0]
+    # A cheap coarse level gains less when every sample pays for the draw
+    @test shared.speedup[1] < plain.speedup[1]
+    # Saved and loaded with the probe
+    path = joinpath(mktempdir(), "probe.jls")
+    save_probe(path, probe)
+    @test load_probe(path).drawn_cost ≈ 160
+
+    # MLMC adds the draw to the cost of the run, once per new sample
+    levels = [p -> [qf(p) + 0.1p[1]^2], p -> [qf(p)]]
+    r0 = mlmc_estimate_adaptive(levels, qois, draw; tolerance = 0.05, cost_per_level = [1.0, 101.0],
+        initial_samples = 10, info_level = 0)
+    r = mlmc_estimate_adaptive(levels, qois, draw; tolerance = 0.05, cost_per_level = [1.0, 101.0],
+        initial_samples = 10, draw_cost = 10.0, info_level = 0)
+    @test r.cost ≈ sum(r.samples .* [1.0, 101.0]) + 10 * sum(r.samples)
+    # and allocates more samples to the dearer coarse level relative to the fine one
+    @test r.samples[1] / r.samples[2] < r0.samples[1] / r0.samples[2]
+    rn = mlmc_estimate_adaptive(levels, qois, draw; tolerance = 0.05, cost_per_level = [1.0, 100.0],
+        initial_samples = 10, draw_cost = 10.0, nested = true, info_level = 0)
+    @test rn.cost ≈ 1.0 * rn.samples[1] + 100.0 * rn.samples[2] + 10 * rn.samples[1]
+end

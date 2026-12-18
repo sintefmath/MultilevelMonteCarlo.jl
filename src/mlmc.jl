@@ -596,6 +596,12 @@ so new batches are merged without reprocessing earlier data.
     same levels, otherwise all 1 (plain MLMC). The weights of a run cannot change
     when it is continued on the same levels, since its accumulators hold the
     weighted corrections.
+- `draw_cost::Real = 0`: Cost of drawing a sample, shared by all the levels
+    evaluated on it and not part of their own costs (e.g. a random field that
+    every level upscales). It is paid once per new sample: in the allocation it
+    is added to the cost of every level (to the first level with `nested`, which
+    every sample includes), and `draw_cost` times the number of new samples is
+    added to the cost of the run.
 - `min_samples::Int = 2`: With `warm_start`, the number of samples every level
     has before the first allocation; levels with fewer are topped up in the
     warm-up. Raise it when the warm start has few samples per level, since the
@@ -642,6 +648,7 @@ function mlmc_estimate_adaptive(
     complete::Bool = true,
     weights = nothing,
     nested::Bool = false,
+    draw_cost::Real = 0.0,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -657,6 +664,10 @@ function mlmc_estimate_adaptive(
     @assert info_level >= 0 "info_level must be non-negative"
     @assert min_samples >= 2 "Need at least 2 samples per level to estimate variance"
     nested && !keep_samples && throw(ArgumentError("nested samples need keep_samples = true"))
+    draw_cost >= 0 || throw(ArgumentError("draw_cost must be non-negative"))
+    n_drawn = Threads.Atomic{Int}(0)
+    # Draw the parameters of a new sample, counting the draws for `draw_cost`
+    _draw() = (Threads.atomic_add!(n_drawn, 1); draw_parameters())
 
     if ismissing(cost_per_level)
         cost_per_level = ones(Float64, n_levels)
@@ -666,6 +677,13 @@ function mlmc_estimate_adaptive(
     end
 
     vqoi = something(variance_qoi, _default_variance_qoi(qoi_functions))
+    # Costs for the allocation: the cost of a new sample of each level, the
+    # shared draw included (once per sample: on the first level when nested)
+    function _allocation_costs()
+        c = Float64.(cost_per_level)
+        nested ? (c[1] += draw_cost) : (c .+= draw_cost)
+        return c
+    end
 
     function _eval_level(level, params)
         t0 = time_ns()
@@ -778,7 +796,7 @@ function mlmc_estimate_adaptive(
     function _sample_body(lvl)
         if lvl == 1
             return function (thread_accs)
-                params = draw_parameters()
+                params = _draw()
                 s = _new_sample(params)
                 q, v, cost = _evaluate_and_record(1, params, s)
                 for j in 1:n_qois
@@ -793,7 +811,7 @@ function mlmc_estimate_adaptive(
             end
         else
             return function (thread_accs)
-                params = draw_parameters()
+                params = _draw()
                 s = _new_sample(params)
                 qf, vf, cost_f = _evaluate_and_record(lvl, params, s)
                 qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
@@ -836,7 +854,7 @@ function mlmc_estimate_adaptive(
                 new[lvl] > 0 || continue
                 info_level > 1 && @info "\tLevels 1:$lvl: drawing $(new[lvl]) samples"
                 body = function ()
-                    params = draw_parameters()
+                    params = _draw()
                     s = _new_sample(params)
                     for l in lvl:-1:1
                         _evaluate_and_record(l, params, s)
@@ -884,7 +902,7 @@ function mlmc_estimate_adaptive(
                     (!isfinite(cost_per_level[lvl]) || cost_per_level[lvl] <= 0) && (cost_per_level[lvl] = 1.0)
                 end
             end
-            c = Float64.(cost_per_level)
+            c = _allocation_costs()
             D = _nested_coefficients(store, names, level_samples, k, n_qois; variance_qoi, weights = w)
             a = _nested_allocation(D, c)
             # N = t a with variance Σ D_l / N_l = tolerance² / 2
@@ -917,6 +935,7 @@ function mlmc_estimate_adaptive(
             added = sum((counts[l] - counts_before[l]) * cost_per_level[l] for l in 1:n_levels)
             cost_accs = [OnlineAccumulator(counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
         end
+        added += draw_cost * n_drawn[]
         result = MLMCResult(names, accs, cost_accs; cost = warm_start_cost + added, warm_start_cost,
             tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples,
             weights = w, nested = true)
@@ -997,14 +1016,15 @@ function mlmc_estimate_adaptive(
             end
         end
 
-        target = optimal_samples_per_level(variances_corrections, variances, Float64.(cost_per_level), effective_tolerance)
+        c = _allocation_costs()
+        target = optimal_samples_per_level(variances_corrections, variances, c, effective_tolerance)
         requested = target .- current_counts
         needed = copy(requested)
 
-        # Cap per-level new work so each level adds at most 10% of total work so far.
-        max_cost = cost_per_level[end] * iteration_cost_limit
+        # Cap the new work per level at iteration_cost_limit samples of the top level
+        max_cost = c[end] * iteration_cost_limit
         for lvl in 1:n_levels
-            level_cost = max(Float64(cost_per_level[lvl]), eps(Float64))
+            level_cost = max(c[lvl], eps(Float64))
             max_new = max_cost / level_cost
             needed[lvl] = isfinite(max_new) ? clamp(needed[lvl], 0, max(1, floor(Int, max_new))) : max(needed[lvl], 0)
         end
@@ -1052,6 +1072,7 @@ function mlmc_estimate_adaptive(
         added = sum((current_counts[l] - counts_before[l]) * cost_per_level[l] for l in 1:n_levels)
         cost_accs = [OnlineAccumulator(current_counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
     end
+    added += draw_cost * n_drawn[]
     result = MLMCResult(names, accs, cost_accs; cost = warm_start_cost + added, warm_start_cost,
         tolerance = effective_tolerance, converged, iterations = completed_iterations, store, level_samples, weights = w)
     if info_level > 0
