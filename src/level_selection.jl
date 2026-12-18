@@ -280,6 +280,7 @@ function probe_levels!(
         if info_level > 0
             @info "Level probe: $ns samples, best hierarchy $(join(probe.names[best.levels], " → ")) " *
                   "(score $(round(best.score, sigdigits = 3))), active: $(join(probe.names[probe.status .== :active], ", "))"
+            flush_output()
         end
         active = findall(==(:active), probe.status)
         issubset(active, best.levels) && break
@@ -292,7 +293,7 @@ function probe_levels!(
         next = min(batch_size, max_samples - ns)
     end
     isnothing(cache) || save_probe(cache, probe)
-    info_level > 0 && show(stdout, MIME"text/plain"(), probe)
+    info_level > 0 && (show(stdout, MIME"text/plain"(), probe); flush_output())
     return probe
 end
 

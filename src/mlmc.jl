@@ -923,6 +923,7 @@ function mlmc_estimate_adaptive(
         if info_level > 0
             println("Completed iterations: $(completed_iterations), converged: $(converged)")
             show(stdout, MIME"text/plain"(), result)
+            flush_output()
         end
         return result
     end
@@ -1056,6 +1057,7 @@ function mlmc_estimate_adaptive(
     if info_level > 0
         println("Completed iterations: $(completed_iterations), converged: $(converged)")
         show(stdout, MIME"text/plain"(), result)
+        flush_output()
     end
     return result
 end

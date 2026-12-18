@@ -1,6 +1,15 @@
 import PrettyTables
 
 """
+    flush_output()
+
+Flush `stdout` and `stderr`. Julia buffers both when they go to a file, so
+progress printed by a long run redirected to a log shows up only at the end
+unless it is flushed.
+"""
+flush_output() = (flush(stdout); flush(stderr); nothing)
+
+"""
     mlmc_print_iteration_start(label, requested, capped)
 
 Print a short message describing how many new samples were requested by the
@@ -15,6 +24,7 @@ function mlmc_print_iteration_start(
     req = max.(requested, 0)
     plan = max.(capped, 0)
     @info "MLMC $(label): requested $(req), running $(plan) additional samples at levels $(1:length(plan))"
+    flush_output()
 end
 
 """
@@ -95,6 +105,7 @@ function mlmc_print_iteration_summary(
         fit_table_in_display_vertically = false,
     )
     println()
+    flush_output()
 end
 
 """
