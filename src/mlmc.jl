@@ -596,6 +596,12 @@ so new batches are merged without reprocessing earlier data.
     same levels, otherwise all 1 (plain MLMC). The weights of a run cannot change
     when it is continued on the same levels, since its accumulators hold the
     weighted corrections.
+- `variance_fraction::Real = 0.5`: The share of `tolerance²` given to the
+    statistical error (the variance of the estimator); the rest is left for the
+    bias of the finest level against the true value, as in standard MLMC. Use
+    `1` when the finest level is the reference itself, or when the bias is
+    already taken out of `tolerance`: the RMSE then reaches `tolerance` with half
+    the samples of the default.
 - `draw_cost::Real = 0`: Cost of drawing a sample, shared by all the levels
     evaluated on it and not part of their own costs (e.g. a random field that
     every level upscales). It is paid once per new sample: in the allocation it
@@ -649,6 +655,7 @@ function mlmc_estimate_adaptive(
     weights = nothing,
     nested::Bool = false,
     draw_cost::Real = 0.0,
+    variance_fraction::Real = 0.5,
 )
     n_levels = length(levels)
     n_qois = length(qoi_functions)
@@ -665,6 +672,10 @@ function mlmc_estimate_adaptive(
     @assert min_samples >= 2 "Need at least 2 samples per level to estimate variance"
     nested && !keep_samples && throw(ArgumentError("nested samples need keep_samples = true"))
     draw_cost >= 0 || throw(ArgumentError("draw_cost must be non-negative"))
+    0 < variance_fraction <= 1 || throw(ArgumentError("variance_fraction must be in (0, 1]"))
+    # The allocations below give a variance of ε²/2 for a tolerance ε: scale ε
+    # so that the variance is variance_fraction · tolerance²
+    budget_scale = sqrt(2 * variance_fraction)
     n_drawn = Threads.Atomic{Int}(0)
     # Draw the parameters of a new sample, counting the draws for `draw_cost`
     _draw() = (Threads.atomic_add!(n_drawn, 1); draw_parameters())
@@ -905,8 +916,8 @@ function mlmc_estimate_adaptive(
             c = _allocation_costs()
             D = _nested_coefficients(store, names, level_samples, k, n_qois; variance_qoi, weights = w)
             a = _nested_allocation(D, c)
-            # N = t a with variance Σ D_l / N_l = tolerance² / 2
-            t = 2 * sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in 1:n_levels) / effective_tolerance^2
+            # N = t a with variance Σ D_l / N_l = variance_fraction · tolerance²
+            t = 2 * sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in 1:n_levels) / (budget_scale * effective_tolerance)^2
             target = [min(t * a[l], Float64(typemax(Int) ÷ 2)) for l in 1:n_levels]
             target = ceil.(Int, target)
             counts = _counts()
@@ -1017,7 +1028,7 @@ function mlmc_estimate_adaptive(
         end
 
         c = _allocation_costs()
-        target = optimal_samples_per_level(variances_corrections, variances, c, effective_tolerance)
+        target = optimal_samples_per_level(variances_corrections, variances, c, budget_scale * effective_tolerance)
         requested = target .- current_counts
         needed = copy(requested)
 

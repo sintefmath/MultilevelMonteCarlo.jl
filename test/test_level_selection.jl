@@ -495,3 +495,20 @@ end
         initial_samples = 10, draw_cost = 10.0, nested = true, info_level = 0)
     @test rn.cost ≈ 1.0 * rn.samples[1] + 100.0 * rn.samples[2] + 10 * rn.samples[1]
 end
+
+@testset "Variance fraction" begin
+    qf(p) = sin(p[1]) + p[2]
+    levels = [p -> [qf(p) + 0.1p[1]^2], p -> [qf(p)]]
+    qois = Function[out -> out[1]]
+    run(f; kw...) = (rng = MersenneTwister(3); mlmc_estimate_adaptive(levels, qois, () -> randn(rng, 2);
+        tolerance = 0.02, cost_per_level = [1.0, 50.0], initial_samples = 20, max_iterations = 50,
+        iteration_cost_limit = Inf, variance_fraction = f, info_level = 0, kw...))
+    half, full = run(0.5), run(1.0)
+    # The full budget needs about half the samples, and its RMSE reaches the tolerance itself
+    @test 0.35 < sum(full.samples) / sum(half.samples) < 0.65
+    @test full.rmse[1] <= 0.02 * 1.05
+    @test half.rmse[1] <= 0.02 / sqrt(2) * 1.05
+    fn = run(1.0; nested = true)
+    @test fn.rmse[1] <= 0.02 * 1.05
+    @test_throws ArgumentError run(0.0)
+end
