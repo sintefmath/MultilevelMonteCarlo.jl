@@ -395,6 +395,21 @@ end
     @test nested_stats.costs ≈ [1.0, 100.0]
     @test nested_stats.speedup[1] > split_stats.speedup[1]
     @test first(rank_hierarchies(probe; scaled = true, nested = true)).names == ["c", "fine"]
+
+    # The printed probe ranks with the probe's own settings
+    @test occursin("unscaled, independent levels", sprint(show, MIME"text/plain"(), probe))
+    path = joinpath(mktempdir(), "probe.jls")
+    pn = probe_levels(nothing, ["c" => coarse, "fine" => fine], qois, draw; initial_samples = 8, max_samples = 8,
+        scaled = true, nested = true, objective = s -> s[1], cache = path, info_level = 0)
+    @test pn.ranking.scaled && pn.ranking.nested
+    shown = sprint(show, MIME"text/plain"(), pn)
+    @test occursin("objective custom, scaled, nested", shown)
+    best = first(rank_hierarchies(pn; scaled = true, nested = true))
+    @test occursin(string(round(best.score, sigdigits = 3)), shown)
+    @test occursin("unscaled", sprint(io -> show(io, MIME"text/plain"(), pn; scaled = false)))
+    # A function objective is not saved, the other settings are
+    loaded = load_probe(path)
+    @test loaded.ranking.nested && !haskey(loaded.ranking, :objective)
     # D_1 + D_2 is the variance of the reference level on the probe samples
     @test sum(nested_stats.variances[:, 1]) ≈ hierarchy_statistics(probe, ["fine"]).variances[1, 1]
 

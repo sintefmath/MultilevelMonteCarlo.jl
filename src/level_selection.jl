@@ -26,6 +26,9 @@ Fields:
   sum of the squared QoIs).
 - `start_cost`: cost of the warm start (spent before the probe), and
   `start_store_cost` the part of it in `store` (to count it once).
+- `ranking`: the settings the probe ranks hierarchies with (`max_levels`,
+  `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`, `nested`), from the
+  last call of [`probe_levels!`](@ref); the printed probe ranks with them too.
 """
 mutable struct LevelProbe
     names::Vector{String}
@@ -39,6 +42,7 @@ mutable struct LevelProbe
     variance_qoi::Any
     start_cost::Float64
     start_store_cost::Float64
+    ranking::NamedTuple
 end
 
 # Probe samples candidate i was evaluated on
@@ -193,7 +197,7 @@ function probe_levels(
         info_level > 0 && @info "Level probe: starting from $(length(samples)) samples of the warm start with the reference level"
     end
     probe = LevelProbe(names, levels, fine_index, collect(qoi_functions), store, samples, status, messages,
-        variance_qoi, isnothing(warm_start) ? 0.0 : warm_start.cost, store_cost(store))
+        variance_qoi, isnothing(warm_start) ? 0.0 : warm_start.cost, store_cost(store), (;))
     return probe_levels!(probe, draw_parameters; batch = initial_samples, info_level, cache, kwargs...)
 end
 
@@ -226,6 +230,7 @@ function probe_levels!(
     cache::Union{Nothing, AbstractString} = nothing,
 )
     isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
+    probe.ranking = (; max_levels, ordering, objective, tolerance, bias_z, scaled, nested)
     # Catch up reactivated candidates (and those of a warm start) on the existing samples
     for i in eachindex(probe.names)
         probe.status[i] == :active || continue
@@ -569,7 +574,7 @@ rebuilds them.
 function save_probe(path::AbstractString, probe::LevelProbe)
     data = (format = 2, names = probe.names, fine = probe.fine, store = probe.store, samples = probe.samples,
         status = probe.status, messages = probe.messages, start_cost = probe.start_cost,
-        start_store_cost = probe.start_store_cost)
+        start_store_cost = probe.start_store_cost, ranking = _saved_ranking(probe.ranking))
     mkpath(dirname(abspath(path)))
     tmp = path * ".tmp"
     Serialization.serialize(tmp, data)
@@ -612,9 +617,14 @@ function load_probe(path::AbstractString; setup = nothing, constructors = nothin
         end
         samples, start_cost, start_store_cost = collect(1:length(d.params)), 0.0, 0.0
     end
+    ranking = haskey(d, :ranking) ? d.ranking : (;)
     return LevelProbe(d.names, levels, d.fine, collect(qoi_functions), store, samples, d.status, d.messages,
-        nothing, start_cost, start_store_cost)
+        nothing, start_cost, start_store_cost, ranking)
 end
+
+# Ranking settings to save: a function objective (often a closure in a script)
+# is left out, since it may not deserialize in another session
+_saved_ranking(r::NamedTuple) = haskey(r, :objective) && !(r.objective isa Symbol) ? Base.structdiff(r, (; objective = nothing)) : r
 
 """
     mlmc_result(probe, names; variance_qoi = nothing, split = :equal, scaled = false, nested = false) -> MLMCResult
@@ -681,7 +691,7 @@ started from (`probe.start_cost`).
 """
 probe_cost(probe::LevelProbe) = probe.start_cost + store_cost(probe.store) - probe.start_store_cost
 
-function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, objective = :worst)
+function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, kwargs...)
     ns = length(probe.samples)
     nq = ns == 0 ? 0 : length(_value(probe, probe.fine, first(probe.samples)))
     start = probe.start_cost > 0 ? " (warm start $(round(probe.start_cost, sigdigits = 4)))" : ""
@@ -699,7 +709,8 @@ function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, 
     end
     PrettyTables.pretty_table(io, rows; column_labels = ["Level", "Status", "Samples", "Mean cost", "Total cost", "Note"],
         alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
-    ranking = rank_hierarchies(probe; objective)
+    settings = merge(probe.ranking, kwargs)
+    ranking = rank_hierarchies(probe; settings...)
     isempty(ranking) && return
     rows = Matrix{Any}(undef, min(top, length(ranking)), 4)
     for (r, h) in enumerate(ranking[1:size(rows, 1)])
@@ -708,9 +719,19 @@ function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, 
         rows[r, 3] = join(round.(h.speedup, sigdigits = 3), ", ")
         rows[r, 4] = h.samples
     end
-    println(io, "Best hierarchies (speed-up over Monte Carlo on the reference level):")
+    println(io, "Best hierarchies (speed-up over Monte Carlo on the reference level; ", _describe_ranking(settings), "):")
     PrettyTables.pretty_table(io, rows; column_labels = ["Hierarchy", "Score", "Speed-up per QoI", "Samples"],
         alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
+end
+
+function _describe_ranking(r)
+    obj = get(r, :objective, :worst)
+    parts = ["objective " * (obj isa Symbol ? string(obj) : "custom")]
+    push!(parts, get(r, :scaled, false) ? "scaled" : "unscaled")
+    push!(parts, get(r, :nested, false) ? "nested" : "independent levels")
+    tol = get(r, :tolerance, nothing)
+    isnothing(tol) || push!(parts, "tolerance " * string(tol isa Real ? round(tol, sigdigits = 3) : round.(tol, sigdigits = 3)))
+    return join(parts, ", ")
 end
 
 Base.show(io::IO, probe::LevelProbe) = print(io, "LevelProbe($(length(probe.names)) levels, $(length(probe.samples)) samples)")
