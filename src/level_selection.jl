@@ -29,7 +29,7 @@ Fields:
 - `drawn_cost`: the `draw_cost` of the samples the probe drew (see
   [`probe_levels`](@ref)), part of [`probe_cost`](@ref).
 - `ranking`: the settings the probe ranks hierarchies with (`max_levels`,
-  `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`, `nested`, `draw_cost`), from the
+  `ordering`, `objective`, `tolerance`, `relative_tolerance`, `bias_z`, `scaled`, `nested`, `draw_cost`), from the
   last call of [`probe_levels!`](@ref); the printed probe ranks with them too.
 """
 mutable struct LevelProbe
@@ -103,11 +103,12 @@ reorder levels of the suggestion), and [`probe_levels!`](@ref) to continue
 sampling, for example after reactivating discarded levels with
 [`activate_levels!`](@ref).
 
-`max_levels`, `ordering`, `objective`, `tolerance`, `bias_z`, `scaled`,
+`max_levels`, `ordering`, `objective`, `tolerance`, `relative_tolerance`, `bias_z`, `scaled`,
 `nested` and `draw_cost` are passed to `rank_hierarchies`; with `scaled = true` the hierarchies
 are scored with scaled corrections, with `nested = true` for an estimator whose
 levels share samples (see [`hierarchy_statistics`](@ref)). With a `tolerance` (the target RMSE, a number or one per
-QoI) the probe also considers hierarchies that end below the reference level,
+QoI; or a `relative_tolerance`, a fraction of the mean of each QoI on the reference
+level) the probe also considers hierarchies that end below the reference level,
 plain Monte Carlo on a coarse level included: a coarse level whose bias against
 the reference level is well below the tolerance can be enough on its own. The
 reference level is evaluated on every sample regardless, since the bias is
@@ -234,6 +235,7 @@ function probe_levels!(
     max_cost_ratio::Real = 1.0,
     stable_batches::Union{Nothing, Int} = 2,
     tolerance = nothing,
+    relative_tolerance = nothing,
     bias_z::Real = 2,
     scaled::Bool = false,
     nested::Bool = false,
@@ -243,7 +245,7 @@ function probe_levels!(
 )
     isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
     draw_cost >= 0 || throw(ArgumentError("draw_cost must be non-negative"))
-    probe.ranking = (; max_levels, ordering, objective, tolerance, bias_z, scaled, nested, draw_cost = Float64(draw_cost))
+    probe.ranking = (; max_levels, ordering, objective, tolerance, relative_tolerance, bias_z, scaled, nested, draw_cost = Float64(draw_cost))
     # Catch up reactivated candidates (and those of a warm start) on the existing samples
     for i in eachindex(probe.names)
         probe.status[i] == :active || continue
@@ -275,7 +277,8 @@ function probe_levels!(
         end
         ns = length(probe.samples)
         isnothing(cache) || save_probe(cache, probe)
-        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, bias_z, scaled, nested, draw_cost)
+        ranking = rank_hierarchies(probe; max_levels, ordering, objective, tolerance, relative_tolerance, bias_z, scaled,
+            nested, draw_cost)
         isempty(ranking) && break
         best = ranking[1]
         factor = prune_factor isa Function ? prune_factor(ns) : prune_factor
@@ -394,8 +397,8 @@ function mean_cost(probe::LevelProbe, i)
 end
 
 """
-    hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, bias_z = 2, scaled = false,
-                         nested = false, draw_cost = 0)
+    hierarchy_statistics(probe, hierarchy; objective = :worst, tolerance = nothing, relative_tolerance = nothing,
+                         bias_z = 2, scaled = false, nested = false, draw_cost = 0)
 
 Statistics of the MLMC hierarchy `hierarchy` (candidate names or indices,
 coarsest first), estimated on the probe samples that all its levels and the
@@ -409,8 +412,10 @@ be at most `ε² - δ²`, so its work is that of the untruncated case times
 `ε² / (ε² - δ²)`, and it is useless if `|δ| ≥ ε`. The bias is estimated from the
 probe samples, and taken as `|mean| + bias_z` standard errors to allow for the
 error of the estimate. Truncated hierarchies need a `tolerance` (a number, or
-one per QoI, `Inf` for QoIs without a target); without one their speed-up is
-`NaN`.
+one per QoI, `Inf` for QoIs without a target) or a `relative_tolerance` (as
+`tolerance`, but a fraction of the mean of each QoI on the reference level over
+the probe samples, so `0.01` is an RMSE of 1 % of the QoI); without either their
+speed-up is `NaN`.
 
 With `scaled = true` the corrections are scaled, `w_l Q_l - w_{l-1} Q_{l-1}`,
 with the [`regression_weights`](@ref) estimated on the same samples (as in
@@ -433,6 +438,8 @@ Returns a named tuple with
 - `variances[l, j]`: variance of QoI `j` on the first level and of its
   corrections `Q_l - Q_{l-1}` on the others (weighted if `scaled`);
 - `bias[l, j]`: mean of `Q_l - Q_fine`;
+- `tolerance[j]`: the target RMSE of QoI `j` used for truncated hierarchies (`NaN`
+  without one), in the unit of the QoI also when given as `relative_tolerance`;
 - `bias_bound[j]`: the bias of the estimator used for the work: 0 if the
   hierarchy ends at the reference level, `|bias[end, j]| + bias_z · se`
   otherwise;
@@ -445,7 +452,8 @@ Returns a named tuple with
   standard deviation), `:mean` (geometric mean), or a function of the speed-up
   vector. QoIs without variance on the reference level are left out.
 """
-function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing, bias_z::Real = 2,
+function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing,
+        relative_tolerance = nothing, bias_z::Real = 2,
         scaled::Bool = false, nested::Bool = false, draw_cost::Real = 0.0)
     idx = _hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
@@ -471,8 +479,15 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
     bias = zeros(L, nq)
     bias_bound = zeros(nq)
     truncated = idx[end] != probe.fine
-    tol = isnothing(tolerance) ? fill(NaN, nq) : tolerance isa Real ? fill(Float64(tolerance), nq) : Float64.(tolerance)
-    length(tol) == nq || throw(ArgumentError("tolerance must be a number or have one entry per QoI"))
+    isnothing(tolerance) || isnothing(relative_tolerance) ||
+        throw(ArgumentError("give tolerance or relative_tolerance, not both"))
+    _tolerances(t, name) = isnothing(t) ? fill(NaN, nq) : t isa Real ? fill(Float64(t), nq) :
+        length(t) == nq ? Float64.(t) : throw(ArgumentError("$name must be a number or have one entry per QoI"))
+    tol = _tolerances(tolerance, "tolerance")
+    if !isnothing(relative_tolerance)
+        rel = _tolerances(relative_tolerance, "relative_tolerance")
+        tol = [rel[j] * abs(sum(Q(probe.fine, j)) / ns) for j in 1:nq]
+    end
     for j in 1:nq
         qf = Q(probe.fine, j)
         Δ = [l == 1 ? weights[1, j] .* Q(i, j) : weights[l, j] .* Q(i, j) .- weights[l - 1, j] .* Q(idx[l - 1], j)
@@ -503,18 +518,18 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
         objective isa Function ? objective(speedup) :
         throw(ArgumentError("objective must be :worst, :mean or a function"))
     return (levels = idx, names = probe.names[idx], samples = ns, top = idx[end], weights = weights, costs = costs,
-        variances = variances, bias = bias, bias_bound = bias_bound, work = work, speedup = speedup, score = score)
+        variances = variances, bias = bias, bias_bound = bias_bound, tolerance = tol, work = work, speedup = speedup, score = score)
 end
 
 """
     rank_hierarchies(probe; max_levels = 4, ordering = :cost, objective = :worst,
-                     include_discarded = false, tolerance = nothing, bias_z = 2, scaled = false,
+                     include_discarded = false, tolerance = nothing, relative_tolerance = nothing, bias_z = 2, scaled = false,
                      nested = false, draw_cost = 0)
 
 All hierarchies of at most `max_levels` levels built from the active
 candidates (and the discarded ones if `include_discarded`), sorted by
 decreasing score (see [`hierarchy_statistics`](@ref)). They end at the
-reference level; with a `tolerance` also below it (truncated hierarchies,
+reference level; with a `tolerance` or `relative_tolerance` also below it (truncated hierarchies,
 including plain Monte Carlo on each coarse level), whose bias against the
 reference level then counts in their work. With `ordering = :cost` the levels
 of a hierarchy are ordered by increasing mean cost; with `ordering = :any`
@@ -523,7 +538,8 @@ included. With `scaled = true` the hierarchies are scored with scaled correction
 with `nested = true` for levels that share samples.
 """
 function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symbol = :cost,
-        objective = :worst, include_discarded::Bool = false, tolerance = nothing, bias_z::Real = 2, scaled::Bool = false,
+        objective = :worst, include_discarded::Bool = false, tolerance = nothing, relative_tolerance = nothing,
+        bias_z::Real = 2, scaled::Bool = false,
         nested::Bool = false, draw_cost::Real = 0.0)
     ok = include_discarded ? (s -> s != :infeasible) : (s -> s == :active)
     cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && _nevaluated(probe, i) > 0]
@@ -534,12 +550,13 @@ function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symb
     for k in 1:min(max_levels - 1, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
         push!(sequences, vcat(seq, probe.fine))
     end
-    if !isnothing(tolerance)
+    if !isnothing(tolerance) || !isnothing(relative_tolerance)
         for k in 1:min(max_levels, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
             push!(sequences, seq)
         end
     end
-    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, bias_z, scaled, nested, draw_cost) for seq in sequences]
+    ranking = [hierarchy_statistics(probe, seq; objective, tolerance, relative_tolerance, bias_z, scaled, nested, draw_cost)
+               for seq in sequences]
     filter!(h -> !isnan(h.score), ranking)
     sort!(ranking, by = h -> -h.score)
     return ranking
@@ -563,7 +580,7 @@ end
 Names and level functions of the best hierarchy of `probe` (coarsest first),
 ready for [`mlmc_estimate_adaptive`](@ref) (or [`mc_estimate_adaptive`](@ref)
 for a single level). Keyword arguments are passed to
-[`rank_hierarchies`](@ref); with a `tolerance` the best hierarchy may end below
+[`rank_hierarchies`](@ref); with a `tolerance` or `relative_tolerance` the best hierarchy may end below
 the reference level (see [`hierarchy_statistics`](@ref) for its bias).
 """
 function best_hierarchy(probe::LevelProbe; kwargs...)
@@ -754,6 +771,8 @@ function _describe_ranking(r)
     sc > 0 && push!(parts, "draw cost $(round(sc, sigdigits = 3))")
     tol = get(r, :tolerance, nothing)
     isnothing(tol) || push!(parts, "tolerance " * string(tol isa Real ? round(tol, sigdigits = 3) : round.(tol, sigdigits = 3)))
+    rel = get(r, :relative_tolerance, nothing)
+    isnothing(rel) || push!(parts, "relative tolerance " * string(rel isa Real ? round(rel, sigdigits = 3) : round.(rel, sigdigits = 3)))
     return join(parts, ", ")
 end
 

@@ -304,6 +304,34 @@ end
     @test res.names == ["near"] && res.rmse[1] <= 0.105
 end
 
+@testset "Relative tolerance" begin
+    rng = MersenneTwister(5)
+    draw() = randn(rng, 2)
+    # QoIs with a mean of about 3, the second in a unit 1000 times smaller
+    near = setup -> (p -> ([3 + model(p, 0.002), 1000 * (3 + model(p, 0.002))], 1.0))
+    ref = setup -> (p -> ([3 + model(p, 0.0), 1000 * (3 + model(p, 0.0))], 100.0))
+    qois = Function[out -> out[1], out -> out[2]]
+    probe = probe_levels(nothing, ["near" => near, "fine" => ref], qois, draw; initial_samples = 16,
+        max_samples = 16, info_level = 0)
+    m = [sum(pv(probe, "fine", i)[j] for i in 1:16) / 16 for j in 1:2]
+    # A relative tolerance is that fraction of the mean on the reference level, per QoI
+    st = hierarchy_statistics(probe, ["near"]; relative_tolerance = [0.05, 0.01])
+    @test st.tolerance ≈ [0.05, 0.01] .* abs.(m)
+    ab = hierarchy_statistics(probe, ["near"]; tolerance = st.tolerance)
+    @test st.work ≈ ab.work && st.speedup ≈ ab.speedup
+    # A QoI scaled by 1000 has the same relative tolerance and speed-up
+    st2 = hierarchy_statistics(probe, ["near"]; relative_tolerance = 0.05)
+    @test st2.speedup[1] ≈ st2.speedup[2]
+    # Truncated hierarchies are ranked with it, as with an absolute tolerance
+    @test any(h -> h.top != probe.fine, rank_hierarchies(probe; relative_tolerance = 0.05))
+    @test_throws ArgumentError hierarchy_statistics(probe, ["near"]; tolerance = 0.1, relative_tolerance = 0.01)
+    @test_throws ArgumentError hierarchy_statistics(probe, ["near"]; relative_tolerance = [0.1, 0.1, 0.1])
+    # The probe keeps it among its ranking settings
+    probe_levels!(probe, draw; max_samples = 16, relative_tolerance = 0.05, info_level = 0)
+    @test probe.ranking.relative_tolerance == 0.05
+    @test occursin("relative tolerance 0.05", sprint(show, MIME("text/plain"), probe))
+end
+
 @testset "Scaled corrections" begin
     rng = MersenneTwister(6)
     draw() = randn(rng, 2)
