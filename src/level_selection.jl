@@ -49,14 +49,14 @@ mutable struct LevelProbe
 end
 
 # Probe samples candidate i was evaluated on
-_evaluated(probe::LevelProbe, i) = filter(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
-_nevaluated(probe::LevelProbe, i) = count(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
-_value(probe::LevelProbe, i, s) = sample_values(probe.store, probe.names[i], s)
-_cost(probe::LevelProbe, i, s) = sample_cost(probe.store, probe.names[i], s)
+probe_evaluated(probe::LevelProbe, i) = filter(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
+probe_nevaluated(probe::LevelProbe, i) = count(s -> has_evaluation(probe.store, probe.names[i], s), probe.samples)
+probe_sample_value(probe::LevelProbe, i, s) = sample_values(probe.store, probe.names[i], s)
+probe_sample_cost(probe::LevelProbe, i, s) = sample_cost(probe.store, probe.names[i], s)
 
-_constructor_pairs(c::AbstractVector{<:Pair}) = [string(k) => v for (k, v) in c]
-_constructor_pairs(c::NamedTuple) = [string(k) => v for (k, v) in pairs(c)]
-_constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
+constructor_pairs(c::AbstractVector{<:Pair}) = [string(k) => v for (k, v) in c]
+constructor_pairs(c::NamedTuple) = [string(k) => v for (k, v) in pairs(c)]
+constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
 
 """
     probe_levels(setup, constructors, qoi_functions, draw_parameters;
@@ -164,7 +164,7 @@ function probe_levels(
     cache::Union{Nothing, AbstractString} = nothing,
     kwargs...,
 )
-    pairs_ = _constructor_pairs(constructors)
+    pairs_ = constructor_pairs(constructors)
     names = first.(pairs_)
     if !isnothing(cache) && isfile(cache)
         probe = load_probe(cache; setup, constructors, qoi_functions)
@@ -251,10 +251,10 @@ function probe_levels!(
         probe.status[i] == :active || continue
         for s in probe.samples
             has_evaluation(probe.store, probe.names[i], s) && continue
-            _evaluate!(probe, i, s) || break
+            evaluate_level!(probe, i, s) || break
         end
     end
-    _discard_costly!(probe, max_cost_ratio, info_level)
+    discard_costly!(probe, max_cost_ratio, info_level)
     if length(probe.samples) >= max_samples
         isnothing(cache) || save_probe(cache, probe)
     end
@@ -268,12 +268,12 @@ function probe_levels!(
             # Evaluate the fine level first, so that a failure there stops the probe
             for i in vcat(probe.fine, setdiff(eachindex(probe.names), probe.fine))
                 probe.status[i] == :active || continue
-                ok = _evaluate!(probe, i, s)
+                ok = evaluate_level!(probe, i, s)
                 if !ok && i == probe.fine
                     error("fine level failed: $(probe.messages[i])")
                 end
             end
-            _discard_costly!(probe, max_cost_ratio, info_level)
+            discard_costly!(probe, max_cost_ratio, info_level)
         end
         ns = length(probe.samples)
         isnothing(cache) || save_probe(cache, probe)
@@ -316,13 +316,13 @@ end
 
 # Discard active candidates whose mean cost is at least max_cost_ratio times the
 # reference level's, once both have two samples
-function _discard_costly!(probe::LevelProbe, max_cost_ratio, info_level)
+function discard_costly!(probe::LevelProbe, max_cost_ratio, info_level)
     isfinite(max_cost_ratio) || return probe
-    _nevaluated(probe, probe.fine) >= 2 || return probe
+    probe_nevaluated(probe, probe.fine) >= 2 || return probe
     c_fine = mean_cost(probe, probe.fine)
     for i in eachindex(probe.names)
         (i == probe.fine || probe.status[i] != :active) && continue
-        n = _nevaluated(probe, i)
+        n = probe_nevaluated(probe, i)
         n < 2 && continue
         ratio = mean_cost(probe, i) / c_fine
         if ratio >= max_cost_ratio
@@ -336,7 +336,7 @@ end
 
 # Evaluate candidate i on sample s and record the QoIs, variance QoI and cost.
 # Returns false and marks the candidate infeasible if the evaluation fails.
-function _evaluate!(probe::LevelProbe, i, s)
+function evaluate_level!(probe::LevelProbe, i, s)
     params = sample_params(probe.store, s)
     try
         t0 = time_ns()
@@ -366,7 +366,7 @@ samples them.
 """
 function activate_levels!(probe::LevelProbe, names)
     for name in names
-        i = _level_index(probe, name)
+        i = level_index(probe, name)
         probe.status[i] == :infeasible && throw(ArgumentError("level $name is infeasible"))
         probe.status[i] = :active
         probe.messages[i] = ""
@@ -374,8 +374,8 @@ function activate_levels!(probe::LevelProbe, names)
     return probe
 end
 
-_level_index(probe::LevelProbe, i::Integer) = i
-function _level_index(probe::LevelProbe, name)
+level_index(probe::LevelProbe, i::Integer) = i
+function level_index(probe::LevelProbe, name)
     i = findfirst(==(string(name)), probe.names)
     isnothing(i) && throw(ArgumentError("no level named $name"))
     return i
@@ -383,8 +383,8 @@ end
 
 # Candidate indices of a hierarchy (coarsest first). It ends at the reference
 # level, or below it for a truncated hierarchy (biased towards its top level)
-function _hierarchy_indices(probe::LevelProbe, names)
-    idx = [_level_index(probe, h) for h in names]
+function hierarchy_indices(probe::LevelProbe, names)
+    idx = [level_index(probe, h) for h in names]
     isempty(idx) && throw(ArgumentError("empty hierarchy"))
     allunique(idx) || throw(ArgumentError("a level appears twice in $(probe.names[idx])"))
     probe.fine in idx[1:(end - 1)] && throw(ArgumentError("the reference level can only be the top level"))
@@ -392,8 +392,8 @@ function _hierarchy_indices(probe::LevelProbe, names)
 end
 
 function mean_cost(probe::LevelProbe, i)
-    ss = _evaluated(probe, i)
-    return sum(s -> _cost(probe, i, s), ss) / length(ss)
+    ss = probe_evaluated(probe, i)
+    return sum(s -> probe_sample_cost(probe, i, s), ss) / length(ss)
 end
 
 """
@@ -455,16 +455,16 @@ Returns a named tuple with
 function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, tolerance = nothing,
         relative_tolerance = nothing, bias_z::Real = 2,
         scaled::Bool = false, nested::Bool = false, draw_cost::Real = 0.0)
-    idx = _hierarchy_indices(probe, hierarchy)
+    idx = hierarchy_indices(probe, hierarchy)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     needed = union(idx, [probe.fine])
     S = filter(s -> all(i -> has_evaluation(probe.store, probe.names[i], s), needed), probe.samples)
     ns = length(S)
     ns >= 2 || throw(ArgumentError("the levels $(probe.names[needed]) share $ns probe samples, need at least 2"))
-    nq = length(_value(probe, probe.fine, first(S)))
-    Q(i, j) = [_value(probe, i, s)[j] for s in S]
-    c = [sum(s -> _cost(probe, i, s), S) / ns for i in idx]
-    c_fine = sum(s -> _cost(probe, probe.fine, s), S) / ns + draw_cost
+    nq = length(probe_sample_value(probe, probe.fine, first(S)))
+    Q(i, j) = [probe_sample_value(probe, i, s)[j] for s in S]
+    c = [sum(s -> probe_sample_cost(probe, i, s), S) / ns for i in idx]
+    c_fine = sum(s -> probe_sample_cost(probe, probe.fine, s), S) / ns + draw_cost
     costs = nested ? copy(c) : [l == 1 ? c[1] : c[l] + c[l - 1] for l in eachindex(idx)]
     nested ? (costs[1] += draw_cost) : (costs .+= draw_cost)
     L = length(idx)
@@ -481,11 +481,11 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
     truncated = idx[end] != probe.fine
     isnothing(tolerance) || isnothing(relative_tolerance) ||
         throw(ArgumentError("give tolerance or relative_tolerance, not both"))
-    _tolerances(t, name) = isnothing(t) ? fill(NaN, nq) : t isa Real ? fill(Float64(t), nq) :
+    qoi_tolerances(t, name) = isnothing(t) ? fill(NaN, nq) : t isa Real ? fill(Float64(t), nq) :
         length(t) == nq ? Float64.(t) : throw(ArgumentError("$name must be a number or have one entry per QoI"))
-    tol = _tolerances(tolerance, "tolerance")
+    tol = qoi_tolerances(tolerance, "tolerance")
     if !isnothing(relative_tolerance)
-        rel = _tolerances(relative_tolerance, "relative_tolerance")
+        rel = qoi_tolerances(relative_tolerance, "relative_tolerance")
         tol = [rel[j] * abs(sum(Q(probe.fine, j)) / ns) for j in 1:nq]
     end
     for j in 1:nq
@@ -493,15 +493,15 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
         Δ = [l == 1 ? weights[1, j] .* Q(i, j) : weights[l, j] .* Q(i, j) .- weights[l - 1, j] .* Q(idx[l - 1], j)
              for (l, i) in enumerate(idx)]
         for (l, i) in enumerate(idx)
-            variances[l, j] = _var(Δ[l])
-            nested && (variances[l, j] += 2 * sum((_cov(Δ[l], Δ[m]) for m in (l + 1):L); init = 0.0))
+            variances[l, j] = sample_var(Δ[l])
+            nested && (variances[l, j] += 2 * sum((sample_cov(Δ[l], Δ[m]) for m in (l + 1):L); init = 0.0))
             bias[l, j] = sum(Q(i, j) .- qf) / ns
         end
         if truncated
-            bias_bound[j] = abs(bias[end, j]) + bias_z * sqrt(_var(Q(idx[end], j) .- qf) / ns)
+            bias_bound[j] = abs(bias[end, j]) + bias_z * sqrt(sample_var(Q(idx[end], j) .- qf) / ns)
         end
     end
-    work = nested ? [_nested_work(variances[:, j], costs) for j in 1:nq] :
+    work = nested ? [nested_work(variances[:, j], costs) for j in 1:nq] :
            [sum(sqrt.(variances[:, j] .* costs))^2 for j in 1:nq]
     if truncated
         for j in 1:nq
@@ -509,7 +509,7 @@ function hierarchy_statistics(probe::LevelProbe, hierarchy; objective = :worst, 
             work[j] = isnan(ε) ? NaN : isinf(ε) ? work[j] : bias_bound[j] >= ε ? Inf : work[j] * ε^2 / (ε^2 - bias_bound[j]^2)
         end
     end
-    vf = [_var(Q(probe.fine, j)) for j in 1:nq]
+    vf = [sample_var(Q(probe.fine, j)) for j in 1:nq]
     speedup = [vf[j] > 0 ? vf[j] * c_fine / max(work[j], eps()) : NaN for j in 1:nq]
     s = filter(!isnan, speedup)
     score = isempty(s) ? NaN :
@@ -542,16 +542,16 @@ function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symb
         bias_z::Real = 2, scaled::Bool = false,
         nested::Bool = false, draw_cost::Real = 0.0)
     ok = include_discarded ? (s -> s != :infeasible) : (s -> s == :active)
-    cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && _nevaluated(probe, i) > 0]
+    cand = [i for i in eachindex(probe.names) if i != probe.fine && ok(probe.status[i]) && probe_nevaluated(probe, i) > 0]
     sort!(cand, by = i -> mean_cost(probe, i))
-    orderings(subset) = ordering === :cost ? [subset] : ordering === :any ? _permutations(subset) :
+    orderings(subset) = ordering === :cost ? [subset] : ordering === :any ? index_permutations(subset) :
         throw(ArgumentError("ordering must be :cost or :any"))
     sequences = Vector{Vector{Int}}([[probe.fine]])
-    for k in 1:min(max_levels - 1, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
+    for k in 1:min(max_levels - 1, length(cand)), subset in index_combinations(cand, k), seq in orderings(subset)
         push!(sequences, vcat(seq, probe.fine))
     end
     if !isnothing(tolerance) || !isnothing(relative_tolerance)
-        for k in 1:min(max_levels, length(cand)), subset in _combinations(cand, k), seq in orderings(subset)
+        for k in 1:min(max_levels, length(cand)), subset in index_combinations(cand, k), seq in orderings(subset)
             push!(sequences, seq)
         end
     end
@@ -562,16 +562,16 @@ function rank_hierarchies(probe::LevelProbe; max_levels::Int = 4, ordering::Symb
     return ranking
 end
 
-function _combinations(v, k)
+function index_combinations(v, k)
     k == 0 && return [eltype(v)[]]
     length(v) < k && return Vector{eltype(v)}[]
-    with = [vcat(v[1], c) for c in _combinations(v[2:end], k - 1)]
-    return vcat(with, _combinations(v[2:end], k))
+    with = [vcat(v[1], c) for c in index_combinations(v[2:end], k - 1)]
+    return vcat(with, index_combinations(v[2:end], k))
 end
 
-function _permutations(v)
+function index_permutations(v)
     length(v) <= 1 && return [copy(v)]
-    return [vcat(v[i], p) for i in eachindex(v) for p in _permutations(deleteat!(copy(v), i))]
+    return [vcat(v[i], p) for i in eachindex(v) for p in index_permutations(deleteat!(copy(v), i))]
 end
 
 """
@@ -594,7 +594,7 @@ end
 Level functions of the candidates `names`.
 """
 function hierarchy_levels(probe::LevelProbe, names)
-    idx = _hierarchy_indices(probe, names)
+    idx = hierarchy_indices(probe, names)
     any(i -> !(probe.levels[i] isa Function), idx) &&
         throw(ArgumentError("level functions missing; load the probe with its setup and constructors"))
     return Function[probe.levels[i] for i in idx]
@@ -610,7 +610,7 @@ rebuilds them.
 function save_probe(path::AbstractString, probe::LevelProbe)
     data = (format = 2, names = probe.names, fine = probe.fine, store = probe.store, samples = probe.samples,
         status = probe.status, messages = probe.messages, start_cost = probe.start_cost,
-        start_store_cost = probe.start_store_cost, drawn_cost = probe.drawn_cost, ranking = _saved_ranking(probe.ranking))
+        start_store_cost = probe.start_store_cost, drawn_cost = probe.drawn_cost, ranking = saved_ranking(probe.ranking))
     mkpath(dirname(abspath(path)))
     tmp = path * ".tmp"
     Serialization.serialize(tmp, data)
@@ -633,7 +633,7 @@ function load_probe(path::AbstractString; setup = nothing, constructors = nothin
     d = Serialization.deserialize(path)
     levels = Any[nothing for _ in d.names]
     if !isnothing(constructors)
-        cpairs = _constructor_pairs(constructors)
+        cpairs = constructor_pairs(constructors)
         first.(cpairs) == d.names || throw(ArgumentError(
             "the cached probe in $path has levels $(d.names), the constructors $(first.(cpairs)); delete the cache or use the same constructors"))
         for (i, (_, c)) in enumerate(cpairs)
@@ -661,7 +661,7 @@ end
 
 # Ranking settings to save: a function objective (often a closure in a script)
 # is left out, since it may not deserialize in another session
-_saved_ranking(r::NamedTuple) = haskey(r, :objective) && !(r.objective isa Symbol) ? Base.structdiff(r, (; objective = nothing)) : r
+saved_ranking(r::NamedTuple) = haskey(r, :objective) && !(r.objective isa Symbol) ? Base.structdiff(r, (; objective = nothing)) : r
 
 """
     mlmc_result(probe, names; variance_qoi = nothing, split = :equal, scaled = false, nested = false) -> MLMCResult
@@ -704,7 +704,7 @@ or the sum of the squared QoIs).
 """
 function mlmc_result(probe::LevelProbe, names; variance_qoi = nothing, split::Symbol = :equal, scaled::Bool = false,
         nested::Bool = false)
-    idx = _hierarchy_indices(probe, names)
+    idx = hierarchy_indices(probe, names)
     any(i -> probe.status[i] == :infeasible, idx) && throw(ArgumentError("hierarchy contains infeasible levels"))
     L = length(idx)
     ns = count(s -> all(i -> has_evaluation(probe.store, probe.names[i], s), idx), probe.samples)
@@ -731,18 +731,18 @@ probe_cost(probe::LevelProbe) = probe.start_cost + store_cost(probe.store) - pro
 
 function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, kwargs...)
     ns = length(probe.samples)
-    nq = ns == 0 ? 0 : length(_value(probe, probe.fine, first(probe.samples)))
+    nq = ns == 0 ? 0 : length(probe_sample_value(probe, probe.fine, first(probe.samples)))
     start = probe.start_cost > 0 ? " (warm start $(round(probe.start_cost, sigdigits = 4)))" : ""
     println(io, "LevelProbe: $(length(probe.names)) candidate levels, $ns samples, $nq QoIs, reference $(probe.names[probe.fine]), ",
         "total cost $(round(probe_cost(probe), sigdigits = 4))$start")
     rows = Matrix{Any}(undef, length(probe.names), 6)
     for i in eachindex(probe.names)
-        ss = _evaluated(probe, i)
+        ss = probe_evaluated(probe, i)
         rows[i, 1] = probe.names[i]
         rows[i, 2] = probe.status[i]
         rows[i, 3] = length(ss)
         rows[i, 4] = isempty(ss) ? "" : round(mean_cost(probe, i), sigdigits = 3)
-        rows[i, 5] = round(sum((_cost(probe, i, s) for s in ss); init = 0.0), sigdigits = 3)
+        rows[i, 5] = round(sum((probe_sample_cost(probe, i, s) for s in ss); init = 0.0), sigdigits = 3)
         rows[i, 6] = probe.messages[i]
     end
     PrettyTables.pretty_table(io, rows; column_labels = ["Level", "Status", "Samples", "Mean cost", "Total cost", "Note"],
@@ -757,12 +757,12 @@ function Base.show(io::IO, ::MIME"text/plain", probe::LevelProbe; top::Int = 5, 
         rows[r, 3] = join(round.(h.speedup, sigdigits = 3), ", ")
         rows[r, 4] = h.samples
     end
-    println(io, "Best hierarchies (speed-up over Monte Carlo on the reference level; ", _describe_ranking(settings), "):")
+    println(io, "Best hierarchies (speed-up over Monte Carlo on the reference level; ", describe_ranking(settings), "):")
     PrettyTables.pretty_table(io, rows; column_labels = ["Hierarchy", "Score", "Speed-up per QoI", "Samples"],
         alignment = :l, fit_table_in_display_horizontally = false, fit_table_in_display_vertically = false)
 end
 
-function _describe_ranking(r)
+function describe_ranking(r)
     obj = get(r, :objective, :worst)
     parts = ["objective " * (obj isa Symbol ? string(obj) : "custom")]
     push!(parts, get(r, :scaled, false) ? "scaled" : "unscaled")

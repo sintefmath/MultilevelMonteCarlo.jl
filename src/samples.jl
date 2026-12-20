@@ -80,9 +80,9 @@ function record!(store::SampleStore, name::AbstractString, s::Integer, values::A
     return store
 end
 
-_position(store::SampleStore, name, s) = store.records[name].index[s]
-sample_values(store::SampleStore, name, s) = store.records[name].values[_position(store, name, s)]
-sample_cost(store::SampleStore, name, s) = store.records[name].costs[_position(store, name, s)]
+record_position(store::SampleStore, name, s) = store.records[name].index[s]
+sample_values(store::SampleStore, name, s) = store.records[name].values[record_position(store, name, s)]
+sample_cost(store::SampleStore, name, s) = store.records[name].costs[record_position(store, name, s)]
 
 # Variance QoI of level `name` on sample `s`: `variance_qoi` of the output when
 # it is given and the output was kept, otherwise the value recorded at evaluation
@@ -105,16 +105,16 @@ evaluated_samples(store::SampleStore, name) = haskey(store.records, name) ? stor
 # variance QoI and the cost (both levels of a pair). With level weights `w`
 # (`w[l][j]`, the variance QoI at index n_qois + 1) the contribution is
 # `w[l] Q_l - w[l-1] Q_{l-1}` (see `MLMCResult`); without, `Q_l - Q_{l-1}`.
-_w(w, l, j) = isnothing(w) ? 1.0 : w[l][j]
-_contribution(store, names, l, s, j, w = nothing) = l == 1 ? _w(w, 1, j) * sample_values(store, names[1], s)[j] :
-    _w(w, l, j) * sample_values(store, names[l], s)[j] - _w(w, l - 1, j) * sample_values(store, names[l - 1], s)[j]
-function _vq_contribution(store, names, l, s, vq, w = nothing)
+level_weight(w, l, j) = isnothing(w) ? 1.0 : w[l][j]
+correction_value(store, names, l, s, j, w = nothing) = l == 1 ? level_weight(w, 1, j) * sample_values(store, names[1], s)[j] :
+    level_weight(w, l, j) * sample_values(store, names[l], s)[j] - level_weight(w, l - 1, j) * sample_values(store, names[l - 1], s)[j]
+function correction_vq_value(store, names, l, s, vq, w = nothing)
     k = length(sample_values(store, names[l], s)) + 1
-    return l == 1 ? _w(w, 1, k) * sample_vq(store, names[1], s, vq) :
-           _w(w, l, k) * sample_vq(store, names[l], s, vq) - _w(w, l - 1, k) * sample_vq(store, names[l - 1], s, vq)
+    return l == 1 ? level_weight(w, 1, k) * sample_vq(store, names[1], s, vq) :
+           level_weight(w, l, k) * sample_vq(store, names[l], s, vq) - level_weight(w, l - 1, k) * sample_vq(store, names[l - 1], s, vq)
 end
-_pair_cost(store, names, l, s) = sample_cost(store, names[l], s) + (l == 1 ? 0.0 : sample_cost(store, names[l - 1], s))
-_serves(store, names, l, s) = has_evaluation(store, names[l], s) && (l == 1 || has_evaluation(store, names[l - 1], s))
+pair_cost(store, names, l, s) = sample_cost(store, names[l], s) + (l == 1 ? 0.0 : sample_cost(store, names[l - 1], s))
+serves_level(store, names, l, s) = has_evaluation(store, names[l], s) && (l == 1 || has_evaluation(store, names[l - 1], s))
 
 """
     regression_weights(store, names, samples = all shared samples; variance_qoi = nothing)
@@ -139,14 +139,14 @@ function regression_weights(store::SampleStore, names, samples = nothing; varian
         top = [val(L, s, j) for s in S]
         for l in 1:(L - 1)
             q = [val(l, s, j) for s in S]
-            v = _var(q)
-            w[l][j] = v > 0 ? _cov(q, top) / v : 0.0
+            v = sample_var(q)
+            w[l][j] = v > 0 ? sample_cov(q, top) / v : 0.0
         end
     end
     return w
 end
 
-_cov(x, y) = length(x) < 2 ? 0.0 : (mx = sum(x) / length(x); my = sum(y) / length(y);
+sample_cov(x, y) = length(x) < 2 ? 0.0 : (mx = sum(x) / length(x); my = sum(y) / length(y);
     sum((x .- mx) .* (y .- my)) / (length(x) - 1))
 
 """
@@ -176,7 +176,7 @@ function assign_samples(store::SampleStore, names; split::Symbol = :equal, varia
     excluded = Set{Int}(exclude)
     for s in 1:length(store)
         s in excluded && continue
-        opts = [l for l in 1:L if _serves(store, names, l, s)]
+        opts = [l for l in 1:L if serves_level(store, names, l, s)]
         if length(opts) == 1
             push!(level_samples[opts[1]], s)
         elseif length(opts) > 1
@@ -197,8 +197,8 @@ function assign_samples(store::SampleStore, names; split::Symbol = :equal, varia
         C = zeros(L)
         for l in levels
             ss = [s for (s, o) in multi if l in o]
-            V[l] = _var([_vq_contribution(store, names, l, s, variance_qoi, weights) for s in ss])
-            C[l] = sum(_pair_cost(store, names, l, s) for s in ss) / length(ss)
+            V[l] = sample_var([correction_vq_value(store, names, l, s, variance_qoi, weights) for s in ss])
+            C[l] = sum(pair_cost(store, names, l, s) for s in ss) / length(ss)
         end
         w = zeros(L)
         w[levels] = sqrt.(max.(V[levels], eps()) ./ C[levels])
@@ -217,7 +217,7 @@ function assign_samples(store::SampleStore, names; split::Symbol = :equal, varia
     return level_samples, completable
 end
 
-_var(x) = length(x) < 2 ? 0.0 : (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
+sample_var(x) = length(x) < 2 ? 0.0 : (m = sum(x) / length(x); sum(abs2, x .- m) / (length(x) - 1))
 
 """
     nested_samples(store, names; exclude = ()) -> (level_samples, completable)
@@ -255,31 +255,31 @@ end
 # variance QoI at n_qois + 1): with N_l = |S_l| and S_m ⊆ S_l for m > l,
 #   Var = Σ_l Var(Δ_l)/N_l + 2 Σ_{l<m} Cov(Δ_l, Δ_m)/N_l = Σ_l D_l / N_l,
 #   D_l = Var(Δ_l) + 2 Σ_{m>l} Cov(Δ_l, Δ_m),
-# where Δ_l is the contribution of level l (see `_contribution`). Var(Δ_l) is
+# where Δ_l is the contribution of level l (see `correction_value`). Var(Δ_l) is
 # estimated on S_l and Cov(Δ_l, Δ_m) on S_m. With the regression weights of two
 # levels the covariance vanishes, and D_l are the MLMC variances.
-function _nested_coefficients(store, names, level_samples, j, n_qois; variance_qoi = nothing, weights = nothing)
+function nested_coefficients(store, names, level_samples, j, n_qois; variance_qoi = nothing, weights = nothing)
     L = length(names)
-    Δ(l, s) = j <= n_qois ? _contribution(store, names, l, s, j, weights) :
-              _vq_contribution(store, names, l, s, variance_qoi, weights)
+    Δ(l, s) = j <= n_qois ? correction_value(store, names, l, s, j, weights) :
+              correction_vq_value(store, names, l, s, variance_qoi, weights)
     D = zeros(L)
     for l in 1:L
-        D[l] = _var([Δ(l, s) for s in level_samples[l]])
+        D[l] = sample_var([Δ(l, s) for s in level_samples[l]])
         for m in (l + 1):L
             S = level_samples[m]
-            D[l] += 2 * _cov([Δ(l, s) for s in S], [Δ(m, s) for s in S])
+            D[l] += 2 * sample_cov([Δ(l, s) for s in S], [Δ(m, s) for s in S])
         end
     end
     return D
 end
 
-_nested_variance(D, N) = sum(N[l] > 0 ? D[l] / N[l] : 0.0 for l in eachindex(D))
+nested_variance(D, N) = sum(N[l] > 0 ? D[l] / N[l] : 0.0 for l in eachindex(D))
 
 # Sample counts with nested samples, up to a common factor: N_l ∝ √(D_l / c_l)
 # with c_l the cost of level l alone (each sample of S_l pays it once), made
 # non-increasing towards the top (S_{l+1} ⊆ S_l). Coefficients D_l ≤ 0 (a level
 # that does not help) get no samples beyond those of the level above.
-function _nested_allocation(D, c)
+function nested_allocation(D, c)
     a = sqrt.(max.(D, 0.0) ./ max.(c, eps()))
     for l in (length(a) - 1):-1:1
         a[l] = max(a[l], a[l + 1])
@@ -288,11 +288,11 @@ function _nested_allocation(D, c)
 end
 
 # Work (cost × variance) of the nested estimator per unit squared tolerance, for
-# the allocation `_nested_allocation`: N = t a gives variance Σ D_l/(t a_l) and
+# the allocation `nested_allocation`: N = t a gives variance Σ D_l/(t a_l) and
 # cost t Σ a_l c_l, so for variance ε² the cost is (Σ a_l c_l)(Σ D_l / a_l) / ε².
 # Equal to the MLMC work (Σ_l √(D_l c_l))² when the allocation needs no fix.
-function _nested_work(D, c)
-    a = _nested_allocation(D, c)
+function nested_work(D, c)
+    a = nested_allocation(D, c)
     all(iszero, a) && return 0.0
     return sum(a .* c) * max(sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in eachindex(a)), 0.0)
 end

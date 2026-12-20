@@ -133,7 +133,7 @@ function MLMCResult(names, accs, cost_accs; cost::Real, warm_start_cost::Real = 
     rmse = if nested && L > 1
         isnothing(store) && throw(ArgumentError("nested samples need the sample store"))
         names_s = collect(String, names)
-        [sqrt(max(_nested_variance(_nested_coefficients(store, names_s, level_samples, j, nq; weights = w), samples), 0.0))
+        [sqrt(max(nested_variance(nested_coefficients(store, names_s, level_samples, j, nq; weights = w), samples), 0.0))
          for j in 1:nq]
     else
         [sqrt(sum(samples[l] > 0 ? get_variance(accs[l][j]) / samples[l] : 0.0 for l in 1:L)) for j in 1:nq]
@@ -145,22 +145,22 @@ end
 # Accumulators of the hierarchy `names` from the stored samples of each level,
 # and cost accumulators from every stored sample with the evaluations a level
 # needs (with `nested`, of the level alone on every sample it was evaluated on)
-function _accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing, weights = nothing,
+function level_accumulators(store::SampleStore, names, level_samples, n_qois; variance_qoi = nothing, weights = nothing,
         nested::Bool = false)
     L = length(names)
     accs = [[OnlineAccumulator() for _ in 1:(n_qois + 1)] for _ in 1:L]
     for l in 1:L, s in level_samples[l]
         for j in 1:n_qois
-            update!(accs[l][j], _contribution(store, names, l, s, j, weights))
+            update!(accs[l][j], correction_value(store, names, l, s, j, weights))
         end
-        update!(accs[l][n_qois + 1], _vq_contribution(store, names, l, s, variance_qoi, weights))
+        update!(accs[l][n_qois + 1], correction_vq_value(store, names, l, s, variance_qoi, weights))
     end
     cost_accs = [OnlineAccumulator() for _ in 1:L]
     for l in 1:L, s in evaluated_samples(store, names[l])
         if nested
             update!(cost_accs[l], sample_cost(store, names[l], s))
-        elseif _serves(store, names, l, s)
-            update!(cost_accs[l], _pair_cost(store, names, l, s))
+        elseif serves_level(store, names, l, s)
+            update!(cost_accs[l], pair_cost(store, names, l, s))
         end
     end
     return accs, cost_accs
@@ -183,7 +183,7 @@ function MLMCResult(store::SampleStore, names; split::Symbol = :equal, variance_
     first_name = findfirst(n -> !isempty(evaluated_samples(store, n)), names)
     isnothing(first_name) && throw(ArgumentError("no stored evaluations of the levels $names"))
     n_qois = length(store.records[names[first_name]].values[1])
-    accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights, nested)
+    accs, cost_accs = level_accumulators(store, names, level_samples, n_qois; variance_qoi, weights, nested)
     w = isnothing(weights) ? [ones(n_qois + 1) for _ in names] : weights
     return MLMCResult(names, accs, cost_accs; cost, store, level_samples, weights = w, nested)
 end
@@ -313,12 +313,12 @@ end
 #= ── MLMC core functions ────────────────────────────────────────────────── =#
 
 """
-    _default_variance_qoi(qoi_functions)
+    default_variance_qoi(qoi_functions)
 
 Return a callable `out -> Σᵢ qᵢ(out)²` used as the default scalar QoI
 for variance-based sample allocation when multiple QoIs are present.
 """
-_default_variance_qoi(qoi_functions) = out -> sum(q(out)^2 for q in qoi_functions)
+default_variance_qoi(qoi_functions) = out -> sum(q(out)^2 for q in qoi_functions)
 
 """
     variance_per_level(levels, qoi_functions, samples_per_level, draw_parameters;
@@ -364,7 +364,7 @@ function variance_per_level(
     n_levels = length(levels)
     @assert length(samples_per_level) == n_levels "samples_per_level length must match levels"
 
-    vqoi = something(variance_qoi, _default_variance_qoi(qoi_functions))
+    vqoi = something(variance_qoi, default_variance_qoi(qoi_functions))
 
     variances = zeros(Float64, n_levels)
     variances_corrections = zeros(Float64, max(n_levels - 1, 0))
@@ -679,7 +679,7 @@ function mlmc_estimate_adaptive(
     budget_scale = sqrt(2 * variance_fraction)
     n_drawn = Threads.Atomic{Int}(0)
     # Draw the parameters of a new sample, counting the draws for `draw_cost`
-    _draw() = (Threads.atomic_add!(n_drawn, 1); draw_parameters())
+    draw_counted() = (Threads.atomic_add!(n_drawn, 1); draw_parameters())
 
     if ismissing(cost_per_level)
         cost_per_level = ones(Float64, n_levels)
@@ -688,16 +688,16 @@ function mlmc_estimate_adaptive(
         estimate_cost = false
     end
 
-    vqoi = something(variance_qoi, _default_variance_qoi(qoi_functions))
+    vqoi = something(variance_qoi, default_variance_qoi(qoi_functions))
     # Costs for the allocation: the cost of a new sample of each level, the
     # shared draw included (once per sample: on the first level when nested)
-    function _allocation_costs()
+    function allocation_costs()
         c = Float64.(cost_per_level)
         nested ? (c[1] += draw_cost) : (c .+= draw_cost)
         return c
     end
 
-    function _eval_level(level, params)
+    function eval_level(level, params)
         t0 = time_ns()
         out = level(params)
         elapsed = (time_ns() - t0) / 1e9
@@ -764,7 +764,7 @@ function mlmc_estimate_adaptive(
             level_samples, completable = nested ? nested_samples(store, names) :
                                          assign_samples(store, names; split, variance_qoi, weights = w)
             complete || empty!(completable)
-            accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested)
+            accs, cost_accs = level_accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested)
             n_qois_stored = something(findfirst(n -> !isempty(evaluated_samples(store, n)), names), 0)
             n_qois_stored > 0 && @assert length(store.records[names[n_qois_stored]].values[1]) == n_qois "warm_start has a different number of QoIs"
         end
@@ -784,8 +784,8 @@ function mlmc_estimate_adaptive(
     store_lock = ReentrantLock()
 
     # Evaluate a level, record it on sample s of the store, and return its QoIs and variance QoI
-    function _evaluate_and_record(lvl, params, s)
-        out, cost = _eval_level(levels[lvl], params)
+    function evaluate_and_record(lvl, params, s)
+        out, cost = eval_level(levels[lvl], params)
         q = Float64[qoi_functions[j](out) for j in 1:n_qois]
         v = Float64(vqoi(out))
         if !isnothing(store)
@@ -795,27 +795,27 @@ function mlmc_estimate_adaptive(
         end
         return q, v, cost
     end
-    function _new_sample(params)
+    function new_sample(params)
         isnothing(store) && return 0
         return lock(() -> add_sample!(store, params), store_lock)
     end
-    function _assign!(lvl, s)
+    function assign_sample!(lvl, s)
         isnothing(store) && return
         lock(() -> push!(level_samples[lvl], s), store_lock)
     end
 
     # Sample body for a given level
-    function _sample_body(lvl)
+    function sample_body(lvl)
         if lvl == 1
             return function (thread_accs)
-                params = _draw()
-                s = _new_sample(params)
-                q, v, cost = _evaluate_and_record(1, params, s)
+                params = draw_counted()
+                s = new_sample(params)
+                q, v, cost = evaluate_and_record(1, params, s)
                 for j in 1:n_qois
                     update!(thread_accs[j], w[1][j] * q[j])
                 end
                 update!(thread_accs[k], w[1][k] * v)
-                _assign!(1, s)
+                assign_sample!(1, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost)
                     cost_per_level[lvl] = get_mean(cost_accs[lvl])
@@ -823,15 +823,15 @@ function mlmc_estimate_adaptive(
             end
         else
             return function (thread_accs)
-                params = _draw()
-                s = _new_sample(params)
-                qf, vf, cost_f = _evaluate_and_record(lvl, params, s)
-                qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
+                params = draw_counted()
+                s = new_sample(params)
+                qf, vf, cost_f = evaluate_and_record(lvl, params, s)
+                qc, vc, cost_c = evaluate_and_record(lvl - 1, params, s)
                 for j in 1:n_qois
                     update!(thread_accs[j], w[lvl][j] * qf[j] - w[lvl - 1][j] * qc[j])
                 end
                 update!(thread_accs[k], w[lvl][k] * vf - w[lvl - 1][k] * vc)
-                _assign!(lvl, s)
+                assign_sample!(lvl, s)
                 if estimate_cost
                     update!(cost_accs[lvl], cost_f + cost_c)
                     cost_per_level[lvl] = get_mean(cost_accs[lvl])
@@ -842,9 +842,9 @@ function mlmc_estimate_adaptive(
 
     # Nested samples: the accumulators are rebuilt from the store after new
     # evaluations, since a sample enters several levels
-    function _rebuild!()
+    function rebuild!()
         level_samples, _ = nested_samples(store, names)
-        accs, cost_accs = _accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested = true)
+        accs, cost_accs = level_accumulators(store, names, level_samples, n_qois; variance_qoi, weights = w, nested = true)
         if estimate_cost
             for lvl in 1:n_levels
                 get_count(cost_accs[lvl]) > 0 && (cost_per_level[lvl] = get_mean(cost_accs[lvl]))
@@ -856,20 +856,20 @@ function mlmc_estimate_adaptive(
         for (s, h) in completable
             params = sample_params(store, s)
             for lvl in 1:(h - 1)
-                has_evaluation(store, names[lvl], s) || _evaluate_and_record(lvl, params, s)
+                has_evaluation(store, names[lvl], s) || evaluate_and_record(lvl, params, s)
             end
         end
-        _rebuild!()
+        rebuild!()
         # Draw `new[l]` samples evaluated on the levels 1:l
-        function _draw_nested!(new)
+        function draw_nested!(new)
             for lvl in n_levels:-1:1
                 new[lvl] > 0 || continue
                 info_level > 1 && @info "\tLevels 1:$lvl: drawing $(new[lvl]) samples"
                 body = function ()
-                    params = _draw()
-                    s = _new_sample(params)
+                    params = draw_counted()
+                    s = new_sample(params)
                     for l in lvl:-1:1
-                        _evaluate_and_record(l, params, s)
+                        evaluate_and_record(l, params, s)
                     end
                 end
                 if parallel
@@ -880,30 +880,30 @@ function mlmc_estimate_adaptive(
                     foreach(_ -> body(), 1:new[lvl])
                 end
             end
-            _rebuild!()
+            rebuild!()
         end
         # New samples per top level for the sample counts `target` (non-increasing
         # towards the top): a sample for level l also counts for the levels below
-        function _new_for(target, counts)
+        function new_for(target, counts)
             new = zeros(Int, n_levels)
             for lvl in n_levels:-1:1
                 new[lvl] = max(0, target[lvl] - counts[lvl] - sum(new[(lvl + 1):end]; init = 0))
             end
             return new
         end
-        _counts() = [length(level_samples[l]) for l in 1:n_levels]
-        _rmse() = [sqrt(max(_nested_variance(_nested_coefficients(store, names, level_samples, j, n_qois; weights = w),
-            _counts()), 0.0)) for j in 1:n_qois]
+        level_counts() = [length(level_samples[l]) for l in 1:n_levels]
+        current_rmse() = [sqrt(max(nested_variance(nested_coefficients(store, names, level_samples, j, n_qois; weights = w),
+            level_counts()), 0.0)) for j in 1:n_qois]
 
         first_target = isnothing(warm_start) ? fill(initial_samples, n_levels) : fill(min_samples, n_levels)
-        warmup_new = _new_for(first_target, _counts())
+        warmup_new = new_for(first_target, level_counts())
         info_level > 0 && mlmc_print_iteration_start("Warmup", warmup_new, warmup_new)
-        _draw_nested!(warmup_new)
+        draw_nested!(warmup_new)
         estimate_now = [sum(get_mean(accs[l][j]) for l in 1:n_levels) for j in 1:n_qois]
         qoi_scale = max(n_qois == 1 ? abs(estimate_now[1]) : sqrt(sum(abs2, estimate_now)), eps(Float64))
         effective_tolerance = ismissing(tolerance) ? Float64(relative_tolerance) * qoi_scale : Float64(tolerance)
-        info_level > 0 && mlmc_print_iteration_summary("Warmup", _counts(), _allocation_costs(), accs, n_qois,
-            zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
+        info_level > 0 && mlmc_print_iteration_summary("Warmup", level_counts(), allocation_costs(), accs, n_qois,
+            zeros(Int, n_levels), zeros(Int, n_levels); rmse = current_rmse())
 
         converged = false
         completed_iterations = 0
@@ -914,16 +914,16 @@ function mlmc_estimate_adaptive(
                     (!isfinite(cost_per_level[lvl]) || cost_per_level[lvl] <= 0) && (cost_per_level[lvl] = 1.0)
                 end
             end
-            c = _allocation_costs()
-            D = _nested_coefficients(store, names, level_samples, k, n_qois; variance_qoi, weights = w)
-            a = _nested_allocation(D, c)
+            c = allocation_costs()
+            D = nested_coefficients(store, names, level_samples, k, n_qois; variance_qoi, weights = w)
+            a = nested_allocation(D, c)
             # N = t a with variance Σ D_l / N_l = variance_fraction · tolerance²
             t = 2 * sum(a[l] > 0 ? max(D[l], 0.0) / a[l] : 0.0 for l in 1:n_levels) / (budget_scale * effective_tolerance)^2
             target = [min(t * a[l], Float64(typemax(Int) ÷ 2)) for l in 1:n_levels]
             target = ceil.(Int, target)
-            counts = _counts()
+            counts = level_counts()
             requested = target .- counts
-            new = _new_for(target, counts)
+            new = new_for(target, counts)
             # Cap the cost of the new samples per top level, as in the independent case
             for lvl in 1:n_levels
                 max_new = c[end] * iteration_cost_limit / max(sum(c[1:lvl]), eps(Float64))
@@ -934,16 +934,16 @@ function mlmc_estimate_adaptive(
                 converged = true
                 break
             end
-            _draw_nested!(new)
-            info_level > 0 && mlmc_print_iteration_summary("Iteration $iter", _counts(), _allocation_costs(), accs,
-                n_qois, requested, new; rmse = _rmse())
+            draw_nested!(new)
+            info_level > 0 && mlmc_print_iteration_summary("Iteration $iter", level_counts(), allocation_costs(), accs,
+                n_qois, requested, new; rmse = current_rmse())
         end
-        info_level > 0 && mlmc_print_iteration_summary("Final", _counts(), _allocation_costs(), accs, n_qois,
-            zeros(Int, n_levels), zeros(Int, n_levels); rmse = _rmse())
+        info_level > 0 && mlmc_print_iteration_summary("Final", level_counts(), allocation_costs(), accs, n_qois,
+            zeros(Int, n_levels), zeros(Int, n_levels); rmse = current_rmse())
         if estimate_cost
             added = store_cost(store) - store_cost_before
         else
-            counts = _counts()
+            counts = level_counts()
             added = sum((counts[l] - counts_before[l]) * cost_per_level[l] for l in 1:n_levels)
             cost_accs = [OnlineAccumulator(counts[l], Float64(cost_per_level[l]), 0.0) for l in 1:n_levels]
         end
@@ -962,7 +962,7 @@ function mlmc_estimate_adaptive(
     # Complete stored samples that have only the upper level of a pair
     for (s, lvl) in completable
         params = sample_params(store, s)
-        qc, vc, cost_c = _evaluate_and_record(lvl - 1, params, s)
+        qc, vc, cost_c = evaluate_and_record(lvl - 1, params, s)
         qf = sample_values(store, names[lvl], s)
         vf = sample_vq(store, names[lvl], s, variance_qoi)
         for j in 1:n_qois
@@ -984,7 +984,7 @@ function mlmc_estimate_adaptive(
     for lvl in 1:n_levels
         warmup_counts[lvl] > 0 || continue
         info_level > 1 && @info "\tLevel $lvl: drawing $(warmup_counts[lvl]) samples"
-        accumulate_vector_samples!(_sample_body(lvl), accs[lvl], warmup_counts[lvl]; parallel)
+        accumulate_vector_samples!(sample_body(lvl), accs[lvl], warmup_counts[lvl]; parallel)
         if estimate_cost
             cost_per_level[lvl] = get_mean(cost_accs[lvl])
         end
@@ -1000,7 +1000,7 @@ function mlmc_estimate_adaptive(
         mlmc_print_iteration_summary(
             "Warmup",
             current_counts,
-            _allocation_costs(),
+            allocation_costs(),
             accs,
             n_qois,
             zeros(Int, n_levels),
@@ -1028,7 +1028,7 @@ function mlmc_estimate_adaptive(
             end
         end
 
-        c = _allocation_costs()
+        c = allocation_costs()
         target = optimal_samples_per_level(variances_corrections, variances, c, budget_scale * effective_tolerance)
         requested = target .- current_counts
         needed = copy(requested)
@@ -1053,13 +1053,13 @@ function mlmc_estimate_adaptive(
         for lvl in 1:n_levels
             if needed[lvl] > 0
                 info_level > 1 && @info "\tLevel $lvl: drawing $(needed[lvl]) samples"
-                accumulate_vector_samples!(_sample_body(lvl), accs[lvl], needed[lvl]; parallel)
+                accumulate_vector_samples!(sample_body(lvl), accs[lvl], needed[lvl]; parallel)
                 current_counts[lvl] += needed[lvl]
             end
         end
 
         if info_level > 0
-            mlmc_print_iteration_summary("Iteration $iter", current_counts, _allocation_costs(), accs, n_qois, requested, needed)
+            mlmc_print_iteration_summary("Iteration $iter", current_counts, allocation_costs(), accs, n_qois, requested, needed)
         end
     end
 
@@ -1067,7 +1067,7 @@ function mlmc_estimate_adaptive(
         mlmc_print_iteration_summary(
             "Final",
             current_counts,
-            _allocation_costs(),
+            allocation_costs(),
             accs,
             n_qois,
             zeros(Int, n_levels),
@@ -1383,7 +1383,7 @@ function mlmc_sample(
     result = MLMCSamples(fine_arrays, coarse_arrays, corr_arrays, n_levels, n_qois)
 
     if netcdf_path !== nothing
-        _write_mlmc_samples_netcdf(result, netcdf_path)
+        write_mlmc_samples_netcdf(result, netcdf_path)
     end
 
     return result
@@ -1409,7 +1409,7 @@ import Statistics: mean
 import PrettyTables
 import NCDatasets
 
-function _write_mlmc_samples_netcdf(samples::MLMCSamples, path::String)
+function write_mlmc_samples_netcdf(samples::MLMCSamples, path::String)
 
     NCDatasets.NCDataset(path, "c") do ds
         ds.attrib["n_levels"] = samples.n_levels

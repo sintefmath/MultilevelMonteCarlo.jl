@@ -228,7 +228,7 @@ function multivariate_rank_histogram(
     qoi_indices = (1, 2)
     pit_values = Vector{Float64}(undef, n_obs)
 
-    _cdf_method = something(cdf_method, estimate_cdf_mlmc_kernel_density_2d)
+    cdf_estimator = something(cdf_method, estimate_cdf_mlmc_kernel_density_2d)
 
     for i in 1:n_obs
         y1 = observations[1, i]
@@ -239,7 +239,7 @@ function multivariate_rank_histogram(
                               draw_parameters; parallel)
 
         # Estimate 2-D CDF
-        G= _cdf_method(samples, qoi_indices)
+        G= cdf_estimator(samples, qoi_indices)
 
         # Bootstrap-resample ensemble
         # ensemble = ml_bootstrap_resample_multivariate(samples, collect(1:d),
