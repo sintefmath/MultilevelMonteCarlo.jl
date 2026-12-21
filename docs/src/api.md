@@ -105,6 +105,23 @@ MultilevelMonteCarlo.accumulate_samples
 MultilevelMonteCarlo.accumulate_samples!
 MultilevelMonteCarlo.accumulate_vector_samples
 MultilevelMonteCarlo.accumulate_vector_samples!
-MultilevelMonteCarlo._default_variance_qoi
-MultilevelMonteCarlo._legendre_polynomials
+MultilevelMonteCarlo.default_variance_qoi
+MultilevelMonteCarlo.legendre_polynomials
+```
+
+## Sample Store (Internals)
+
+```@docs
+MultilevelMonteCarlo.add_sample!
+MultilevelMonteCarlo.record!
+```
+
+## Progress Output (Internals)
+
+```@docs
+MultilevelMonteCarlo.mlmc_level_qoi_and_variance
+MultilevelMonteCarlo.mlmc_print_iteration_start
+MultilevelMonteCarlo.mlmc_print_iteration_summary
+MultilevelMonteCarlo.mlmc_print_final_statistics
+MultilevelMonteCarlo.flush_output
 ```
