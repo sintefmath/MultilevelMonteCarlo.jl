@@ -84,7 +84,7 @@ level_h(h) = setup -> (p -> ([model(p, h), 2model(p, h)^2], h^-2))
         qois, draw; initial_samples = 8, max_samples = 8, max_cost_ratio = Inf, info_level = 0)
     @test p4.status[2] == :active
 
-    # The probe stops once the best hierarchy is unchanged over stable_batches batches
+    # The probe stops once the best hierarchy of the previous batch still scores within stop_factor of the best
     # (max_levels = 2 so that it does not stop because every level is in the best hierarchy)
     lv = ["h=1/2" => level_h(1 / 2), "h=1/4" => level_h(1 / 4), "h=1/8" => level_h(1 / 8), "fine" => level_h(1 / 16)]
     p5 = probe_levels(nothing, lv, qois, draw; initial_samples = 16, batch_size = 8, max_samples = 400,
@@ -94,6 +94,15 @@ level_h(h) = setup -> (p -> ([model(p, h), 2model(p, h)^2], h^-2))
         prune_factor = Inf, max_levels = 2, stable_batches = nothing, info_level = 0)
     @test length(p6.samples) == 64
     @test_throws ArgumentError probe_levels(nothing, lv, qois, draw; stable_batches = 0, info_level = 0)
+    @test_throws ArgumentError probe_levels(nothing, lv, qois, draw; stop_factor = 0.9, info_level = 0)
+    # The stopping rule compares scores: with an unbounded stop_factor any previous best is good enough,
+    # so the probe stops after the second batch; with stop_factor = 1 it needs a best that is not beaten
+    p7 = probe_levels(nothing, lv, qois, draw; initial_samples = 16, batch_size = 8, max_samples = 400,
+        prune_factor = Inf, max_levels = 2, stop_factor = Inf, info_level = 0)
+    @test length(p7.samples) == 24
+    p8 = probe_levels(nothing, lv, qois, draw; initial_samples = 16, batch_size = 8, max_samples = 400,
+        prune_factor = Inf, max_levels = 2, stop_factor = 1, info_level = 0)
+    @test 24 <= length(p8.samples) < 400
 end
 
 @testset "Probe caching and MLMC warm start" begin

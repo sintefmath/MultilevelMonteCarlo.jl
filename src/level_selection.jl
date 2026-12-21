@@ -63,7 +63,7 @@ constructor_pairs(c::AbstractDict) = [string(k) => v for (k, v) in c]
                  fine = last constructor, initial_samples = 8, batch_size = initial_samples,
                  max_samples = 32, max_levels = 4, ordering = :cost, objective = :worst,
                  prune_factor = n -> 1 + 2sqrt(2 / (n - 1)), max_cost_ratio = 1.0,
-                 stable_batches = 2, tolerance = nothing, bias_z = 2, scaled = false, nested = false,
+                 stable_batches = 2, stop_factor = 1.05, tolerance = nothing, bias_z = 2, scaled = false, nested = false,
                  variance_qoi = nothing,
                  keep_outputs = true, warm_start = nothing, cache = nothing, info_level = 1) -> LevelProbe
 
@@ -86,8 +86,13 @@ hierarchy whose score is within `prune_factor(n)` of the best one, `n` being
 the number of samples so far (the default allows for the sampling error of the
 variances, about `sqrt(2 / (n - 1))` relative). It stops after `max_samples`
 samples, when every active candidate is part of the best hierarchy, or when
-the best hierarchy has been the same after `stable_batches` consecutive
-batches (`nothing` to always go on to `max_samples`).
+the choice of hierarchy has settled: the best hierarchies of the previous
+`stable_batches - 1` batches, scored again with all samples so far, are each
+within a factor `stop_factor` of the best score (`stable_batches = nothing` to
+always go on to `max_samples`). The rule compares scores, not hierarchies: two
+hierarchies with nearly the same score may swap places from batch to batch,
+and either is then a good choice. `stop_factor = 1` asks for a best hierarchy
+that is not beaten at all.
 
 The probe is part of the cost of MLMC, and its most expensive candidates are
 those that cost about as much as the reference level. A candidate whose mean
@@ -234,6 +239,7 @@ function probe_levels!(
     prune_factor = n -> 1 + 2sqrt(2 / max(n - 1, 1)),
     max_cost_ratio::Real = 1.0,
     stable_batches::Union{Nothing, Int} = 2,
+    stop_factor::Real = 1.05,
     tolerance = nothing,
     relative_tolerance = nothing,
     bias_z::Real = 2,
@@ -244,6 +250,7 @@ function probe_levels!(
     cache::Union{Nothing, AbstractString} = nothing,
 )
     isnothing(stable_batches) || stable_batches >= 1 || throw(ArgumentError("stable_batches must be at least 1"))
+    stop_factor >= 1 || throw(ArgumentError("stop_factor must be at least 1"))
     draw_cost >= 0 || throw(ArgumentError("draw_cost must be non-negative"))
     probe.ranking = (; max_levels, ordering, objective, tolerance, relative_tolerance, bias_z, scaled, nested, draw_cost = Float64(draw_cost))
     # Catch up reactivated candidates (and those of a warm start) on the existing samples
@@ -302,10 +309,19 @@ function probe_levels!(
         active = findall(==(:active), probe.status)
         issubset(active, best.levels) && break
         push!(best_history, best.levels)
-        if !isnothing(stable_batches) && length(best_history) >= stable_batches &&
-           all(==(best.levels), best_history[(end - stable_batches + 1):end])
-            info_level > 0 && @info "Level probe: best hierarchy unchanged over $stable_batches batches, stopping"
-            break
+        if !isnothing(stable_batches) && length(best_history) >= stable_batches
+            # The best hierarchies of the previous batches, scored with all samples so far
+            previous = best_history[(end - stable_batches + 1):(end - 1)]
+            scores = [hierarchy_statistics(probe, h; objective, tolerance, relative_tolerance, bias_z, scaled, nested,
+                draw_cost).score for h in previous]
+            if all(sc -> !isnan(sc) && sc >= best.score / stop_factor, scores)
+                if info_level > 0
+                    ratios = join(round.(best.score ./ scores, digits = 3), ", ")
+                    @info "Level probe: best hierarchies of the last $stable_batches batches within a factor " *
+                          "$(round(stop_factor, digits = 3)) of the best score ($ratios), stopping"
+                end
+                break
+            end
         end
         next = min(batch_size, max_samples - ns)
     end
