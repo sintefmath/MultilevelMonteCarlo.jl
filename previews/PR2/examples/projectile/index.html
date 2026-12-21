@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><meta name="referrer" content="no-referrer"/><title>Projectile Motion · MultilevelMonteCarlo.jl</title><meta name="title" content="Projectile Motion · MultilevelMonteCarlo.jl"/><meta property="og:title" content="Projectile Motion · MultilevelMonteCarlo.jl"/><meta property="twitter:title" content="Projectile Motion · MultilevelMonteCarlo.jl"/><meta name="description" content="Documentation for MultilevelMonteCarlo.jl."/><meta property="og:description" content="Documentation for MultilevelMonteCarlo.jl."/><meta property="twitter:description" content="Documentation for MultilevelMonteCarlo.jl."/><meta property="og:url" content="https://sintefmath.github.io/MultilevelMonteCarlo.jl/examples/projectile/"/><meta property="twitter:url" content="https://sintefmath.github.io/MultilevelMonteCarlo.jl/examples/projectile/"/><link rel="canonical" href="https://sintefmath.github.io/MultilevelMonteCarlo.jl/examples/projectile/"/><script data-outdated-warner src="../../assets/warner.js"></script><link href="https://cdnjs.cloudflare.com/ajax/libs/lato-font/3.0.0/css/lato-font.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/juliamono/0.63.2/juliamono.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/fontawesome.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/solid.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.2/css/brands.min.css" rel="stylesheet" type="text/css"/><link href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.8/katex.min.css" rel="stylesheet" type="text/css"/><script>documenterBaseURL="../.."</script><script src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.6/require.min.js" data-main="../../assets/documenter.js"></script><script src="../../search_index.js"></script><script src="../../siteinfo.js"></script><script src="../../../versions.js"></script><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-mocha.css" data-theme-name="catppuccin-mocha"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-macchiato.css" data-theme-name="catppuccin-macchiato"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-frappe.css" data-theme-name="catppuccin-frappe"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/catppuccin-latte.css" data-theme-name="catppuccin-latte"/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-dark.css" data-theme-name="documenter-dark" data-theme-primary-dark/><link class="docs-theme-link" rel="stylesheet" type="text/css" href="../../assets/themes/documenter-light.css" data-theme-name="documenter-light" data-theme-primary/><script src="../../assets/themeswap.js"></script></head><body><div id="documenter"><nav class="docs-sidebar"><div class="docs-package-name"><span class="docs-autofit"><a href="../../">MultilevelMonteCarlo.jl</a></span></div><button class="docs-search-query input is-rounded is-small is-clickable my-2 mx-auto py-1 px-2" id="documenter-search-query">Search docs (Ctrl + /)</button><ul class="docs-menu"><li><a class="tocitem" href="../../">Home</a></li><li><span class="tocitem">Examples</span><ul><li class="is-active"><a class="tocitem" href>Projectile Motion</a><ul class="internal"><li><a class="tocitem" href="#Problem-Setup"><span>Problem Setup</span></a></li><li><a class="tocitem" href="#Define-Uncertain-Parameters"><span>Define Uncertain Parameters</span></a></li><li><a class="tocitem" href="#Define-MLMC-Levels-and-QoI-Functions"><span>Define MLMC Levels and QoI Functions</span></a></li><li><a class="tocitem" href="#Variance-Estimation-and-Optimal-Allocation"><span>Variance Estimation and Optimal Allocation</span></a></li><li><a class="tocitem" href="#MLMC-Estimation-(Scalar-QoIs)"><span>MLMC Estimation (Scalar QoIs)</span></a></li><li><a class="tocitem" href="#Mean-Trajectory:-MLMC-vs-Monte-Carlo"><span>Mean Trajectory: MLMC vs Monte Carlo</span></a></li><li><a class="tocitem" href="#Adaptive-MLMC"><span>Adaptive MLMC</span></a></li></ul></li><li><a class="tocitem" href="../sample_storage/">Sample Storage &amp; NetCDF</a></li><li><a class="tocitem" href="../pdf_estimation/">PDF &amp; CDF Estimation</a></li><li><a class="tocitem" href="../rank_histograms/">Rank Histograms</a></li><li><a class="tocitem" href="../multivariate_rank/">Multivariate Rank Histogram</a></li><li><a class="tocitem" href="../projectile_wind/">Projectile in Wind</a></li></ul></li><li><a class="tocitem" href="../../api/">API Reference</a></li></ul><div class="docs-version-selector field has-addons"><div class="control"><span class="docs-label button is-static is-size-7">Version</span></div><div class="docs-selector control is-expanded"><div class="select is-fullwidth is-size-7"><select id="documenter-version-selector"></select></div></div></div></nav><div class="docs-main"><header class="docs-navbar"><a class="docs-sidebar-button docs-navbar-link fa-solid fa-bars is-hidden-desktop" id="documenter-sidebar-button" href="#"></a><nav class="breadcrumb"><ul class="is-hidden-mobile"><li><a class="is-disabled">Examples</a></li><li class="is-active"><a href>Projectile Motion</a></li></ul><ul class="is-hidden-tablet"><li class="is-active"><a href>Projectile Motion</a></li></ul></nav><div class="docs-right"><a class="docs-navbar-link" href="https://github.com/sintefmath/MultilevelMonteCarlo.jl" title="View the repository on GitHub"><span class="docs-icon fa-brands"></span><span class="docs-label is-hidden-touch">GitHub</span></a><a class="docs-navbar-link" href="https://github.com/sintefmath/MultilevelMonteCarlo.jl/blob/main/docs/src/examples/projectile.md" title="Edit source on GitHub"><span class="docs-icon fa-solid"></span></a><a class="docs-settings-button docs-navbar-link fa-solid fa-gear" id="documenter-settings-button" href="#" title="Settings"></a><a class="docs-article-toggle-button fa-solid fa-chevron-up" id="documenter-article-toggle-button" href="javascript:;" title="Collapse all docstrings"></a></div></header><article class="content" id="documenter-page"><h1 id="Projectile-Motion"><a class="docs-heading-anchor" href="#Projectile-Motion">Projectile Motion</a><a id="Projectile-Motion-1"></a><a class="docs-heading-anchor-permalink" href="#Projectile-Motion" title="Permalink"></a></h1><p>This example demonstrates MLMC estimation applied to a projectile motion model with uncertain parameters (initial height, speed, angle, mass, drag).</p><h2 id="Problem-Setup"><a class="docs-heading-anchor" href="#Problem-Setup">Problem Setup</a><a id="Problem-Setup-1"></a><a class="docs-heading-anchor-permalink" href="#Problem-Setup" title="Permalink"></a></h2><p>We define a simple projectile simulation with drag and wrap it as an MLMC hierarchy by varying the time-step resolution.</p><pre><code class="language-julia hljs">using Parameters
+using Random
+
+Random.seed!(123)
+
+@with_kw struct Drag{RhoType, CdType, AreaType}
+    ρ::RhoType = 1.225
+    C_d::CdType = 0.47
+    A::AreaType = 0.01
+end
+
+function (d::Drag)(v)
+    return 0.5 * d.ρ * d.C_d * d.A * v^2
+end
+
+@with_kw struct ProjectileParameters{HeightType, SpeedType, AngleType, MassType, DragType}
+    initial_height::HeightType
+    initial_speed::SpeedType
+    angle_in_degrees::AngleType
+    mass::MassType
+    drag::DragType
+end
+
+import Random: rand
+
+function rand(p::ProjectileParameters)
+    ProjectileParameters(
+        initial_height = p.initial_height isa Real ? p.initial_height : rand(p.initial_height),
+        initial_speed  = p.initial_speed  isa Real ? p.initial_speed  : rand(p.initial_speed),
+        angle_in_degrees = p.angle_in_degrees isa Real ? p.angle_in_degrees : rand(p.angle_in_degrees),
+        mass = p.mass isa Real ? p.mass : rand(p.mass),
+        drag = Drag(
+            ρ   = p.drag.ρ   isa Real ? p.drag.ρ   : rand(p.drag.ρ),
+            C_d = p.drag.C_d isa Real ? p.drag.C_d : rand(p.drag.C_d),
+            A   = p.drag.A   isa Real ? p.drag.A   : rand(p.drag.A),
+        ),
+    )
+end
+
+function projectile_motion(p::ProjectileParameters; endtime=5.0, resolution=0.01)
+    g = 9.81
+    θ = deg2rad(p.angle_in_degrees)
+    vx, vy = p.initial_speed * cos(θ), p.initial_speed * sin(θ)
+    dt = resolution
+    ts = collect(0.0:dt:endtime)
+    xs = zeros(length(ts))
+    ys = zeros(length(ts))
+    xs[1] = 0.0
+    ys[1] = Float64(p.initial_height)
+    last_i = 1
+    for i in 2:length(ts)
+        v = sqrt(vx^2 + vy^2)
+        fd = p.drag(v)
+        vx += (-fd * vx / v / p.mass) * dt
+        vy += (-g - fd * vy / v / p.mass) * dt
+        xs[i] = xs[i-1] + vx * dt
+        ys[i] = ys[i-1] + vy * dt
+        last_i = i
+        ys[i] &lt; 0 &amp;&amp; break
+    end
+    return (x=xs[1:last_i], y=ys[1:last_i])
+end</code></pre><h2 id="Define-Uncertain-Parameters"><a class="docs-heading-anchor" href="#Define-Uncertain-Parameters">Define Uncertain Parameters</a><a id="Define-Uncertain-Parameters-1"></a><a class="docs-heading-anchor-permalink" href="#Define-Uncertain-Parameters" title="Permalink"></a></h2><pre><code class="language-julia hljs">using Distributions
+
+parameters_uncertain = ProjectileParameters(
+    initial_height = Uniform(1.5, 1.7),
+    initial_speed  = Uniform(8, 12),
+    angle_in_degrees = Uniform(30, 60),
+    mass = Uniform(0.1, 0.5),
+    drag = Drag(ρ=Uniform(1.0, 1.5), C_d=Uniform(0.3, 0.6), A=Uniform(0.005, 0.015)),
+)</code></pre><h2 id="Define-MLMC-Levels-and-QoI-Functions"><a class="docs-heading-anchor" href="#Define-MLMC-Levels-and-QoI-Functions">Define MLMC Levels and QoI Functions</a><a id="Define-MLMC-Levels-and-QoI-Functions-1"></a><a class="docs-heading-anchor-permalink" href="#Define-MLMC-Levels-and-QoI-Functions" title="Permalink"></a></h2><p>The <strong>levels</strong> are the same physical model run at different time-step resolutions. The <strong>QoI functions</strong> extract scalar quantities from the model output.</p><pre><code class="language-julia hljs">using MultilevelMonteCarlo
+
+timestepsizes = 2.0 .^ (-2:-1:-6)
+
+levels = Function[
+    let dt = dt
+        params -&gt; projectile_motion(params; endtime=5.0, resolution=dt)
+    end
+    for dt in timestepsizes
+]
+
+qoi_distance(output)   = maximum(output.x)
+qoi_max_height(output) = maximum(output.y)
+qoi_functions = Function[qoi_distance, qoi_max_height]</code></pre><h2 id="Variance-Estimation-and-Optimal-Allocation"><a class="docs-heading-anchor" href="#Variance-Estimation-and-Optimal-Allocation">Variance Estimation and Optimal Allocation</a><a id="Variance-Estimation-and-Optimal-Allocation-1"></a><a class="docs-heading-anchor-permalink" href="#Variance-Estimation-and-Optimal-Allocation" title="Permalink"></a></h2><pre><code class="language-julia hljs">samples_per_level = fill(1024, length(timestepsizes))
+
+variances_corrections, variances = variance_per_level(
+    levels, qoi_functions, samples_per_level,
+    () -&gt; rand(parameters_uncertain),
+)
+
+println(&quot;Variance of corrections: &quot;, round.(variances_corrections, sigdigits=3))
+println(&quot;Variance per level:      &quot;, round.(variances, sigdigits=3))</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Variance of corrections: [96.2, 27.2, 6.44, 1.75]
+Variance per level:      [1780.0, 1970.0, 2210.0, 2100.0, 2200.0]</code></pre><p>Compute the optimal sample allocation for a given tolerance:</p><pre><code class="language-julia hljs">tolerance = 0.1
+cost_per_level = timestepsizes .^ (-1)
+
+samples_optimal = optimal_samples_per_level(
+    variances_corrections, variances, cost_per_level, tolerance,
+)
+println(&quot;Optimal samples per level: &quot;, samples_optimal)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">Optimal samples per level: [666200, 109543, 41217, 14173, 5216]</code></pre><h2 id="MLMC-Estimation-(Scalar-QoIs)"><a class="docs-heading-anchor" href="#MLMC-Estimation-(Scalar-QoIs)">MLMC Estimation (Scalar QoIs)</a><a id="MLMC-Estimation-(Scalar-QoIs)-1"></a><a class="docs-heading-anchor-permalink" href="#MLMC-Estimation-(Scalar-QoIs)" title="Permalink"></a></h2><pre><code class="language-julia hljs">result = mlmc_estimate(
+    levels, qoi_functions, samples_per_level,
+    () -&gt; rand(parameters_uncertain),
+)
+println(&quot;MLMC estimates: distance = &quot;, round(result[1], digits=3),
+        &quot;, max height = &quot;, round(result[2], digits=3))</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">MLMC estimates: distance = 10.218, max height = 3.986</code></pre><h2 id="Mean-Trajectory:-MLMC-vs-Monte-Carlo"><a class="docs-heading-anchor" href="#Mean-Trajectory:-MLMC-vs-Monte-Carlo">Mean Trajectory: MLMC vs Monte Carlo</a><a id="Mean-Trajectory:-MLMC-vs-Monte-Carlo-1"></a><a class="docs-heading-anchor-permalink" href="#Mean-Trajectory:-MLMC-vs-Monte-Carlo" title="Permalink"></a></h2><p>To compute the <strong>mean trajectory</strong> <span>$E[y(x)]$</span>, we define a vector-valued QoI that interpolates each simulated trajectory onto a common horizontal grid.</p><pre><code class="language-julia hljs"># Fixed horizontal grid for trajectory interpolation
+const x_grid = collect(range(0, 10, length=100))
+
+function interp_trajectory(x_traj, y_traj, xg)
+    n = length(x_traj)
+    result = zeros(length(xg))
+    for (i, xv) in enumerate(xg)
+        if xv &lt;= x_traj[1]
+            result[i] = y_traj[1]
+        elseif xv &gt;= x_traj[end]
+            result[i] = 0.0
+        else
+            idx = searchsortedlast(x_traj, xv)
+            frac = (xv - x_traj[idx]) / (x_traj[idx+1] - x_traj[idx])
+            result[i] = (1 - frac) * y_traj[idx] + frac * y_traj[idx+1]
+        end
+        result[i] = max(0.0, result[i])
+    end
+    return result
+end
+
+qoi_trajectory(output) = interp_trajectory(output.x, output.y, x_grid)
+
+# MLMC mean trajectory
+mlmc_traj = mlmc_estimate_vector_qoi(
+    levels, qoi_trajectory, samples_per_level,
+    () -&gt; rand(parameters_uncertain),
+)
+
+# MC mean trajectory (same total work, finest level only)
+mc_traj = evaluate_monte_carlo_vector_qoi(
+    2000,
+    () -&gt; rand(parameters_uncertain),
+    levels[end],
+    qoi_trajectory,
+)</code></pre><pre><code class="language-julia hljs">using CairoMakie
+
+fig = Figure(size=(700, 400))
+ax = Axis(fig[1, 1]; xlabel=&quot;Horizontal distance (m)&quot;, ylabel=&quot;Height (m)&quot;,
+          title=&quot;Mean Trajectory: MLMC vs Monte Carlo&quot;)
+lines!(ax, x_grid, mlmc_traj; label=&quot;MLMC mean&quot;, color=:blue, linewidth=2)
+lines!(ax, x_grid, mc_traj; label=&quot;MC mean (finest level)&quot;, color=:red,
+       linewidth=2, linestyle=:dash)
+axislegend(ax; position=:rt)
+fig</code></pre><img src="23e16d06.png" alt="Example block output" width="700" height="400"/><h2 id="Adaptive-MLMC"><a class="docs-heading-anchor" href="#Adaptive-MLMC">Adaptive MLMC</a><a id="Adaptive-MLMC-1"></a><a class="docs-heading-anchor-permalink" href="#Adaptive-MLMC" title="Permalink"></a></h2><p>The adaptive variant iteratively refines sample counts to meet the target tolerance:</p><pre><code class="language-julia hljs">adaptive = mlmc_estimate_adaptive(
+    levels, qoi_functions,
+    () -&gt; rand(parameters_uncertain);
+    cost_per_level, tolerance,
+    initial_samples = 100,
+)
+println(&quot;Adaptive MLMC: distance = &quot;, round(adaptive.estimates[1], digits=3),
+        &quot;, max height = &quot;, round(adaptive.estimates[2], digits=3))
+println(&quot;Final sample counts: &quot;, adaptive.samples)</code></pre><pre class="documenter-example-output"><code class="nohighlight hljs ansi">[ Info: MLMC Warmup: requested [100, 100, 100, 100, 100], running [100, 100, 100, 100, 100] additional samples at levels 1:5
+
+MLMC Warmup summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 100 │ 4.0  │ [9.90948, 3.17442]     │ 1803.12        │ 0         │ 0   │
+│ 2     │ 100 │ 8.0  │ [0.503267, 0.411084]   │ 88.83          │ 0         │ 0   │
+│ 3     │ 100 │ 16.0 │ [0.197139, 0.223157]   │ 30.4998        │ 0         │ 0   │
+│ 4     │ 100 │ 32.0 │ [0.111129, 0.11015]    │ 7.29708        │ 0         │ 0   │
+│ 5     │ 100 │ 64.0 │ [0.0541335, 0.0567186] │ 1.79457        │ 0         │ 0   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.7751 │ 0.209274  │
+│ 2   │ 3.97553 │ 0.0707112 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 1: requested [677922, 106314, 43991, 15150, 5248], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 1 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 116 │ 4.0  │ [9.782, 3.1641]        │ 1776.15        │ 677922    │ 16  │
+│ 2     │ 108 │ 8.0  │ [0.522005, 0.410126]   │ 89.537         │ 106314    │ 8   │
+│ 3     │ 104 │ 16.0 │ [0.199206, 0.222445]   │ 30.3486        │ 43991     │ 4   │
+│ 4     │ 102 │ 32.0 │ [0.107679, 0.109999]   │ 7.41624        │ 15150     │ 2   │
+│ 5     │ 101 │ 64.0 │ [0.0543772, 0.0566779] │ 1.77664        │ 5248      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.6653 │ 0.19237   │
+│ 2   │ 3.96335 │ 0.0640094 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 2: requested [670642, 106383, 43736, 15223, 5203], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 2 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 132 │ 4.0  │ [9.78782, 3.18177]     │ 1773.6         │ 670642    │ 16  │
+│ 2     │ 116 │ 8.0  │ [0.48591, 0.410397]    │ 104.882        │ 106383    │ 8   │
+│ 3     │ 108 │ 16.0 │ [0.195729, 0.22306]    │ 29.8171        │ 43736     │ 4   │
+│ 4     │ 104 │ 32.0 │ [0.109838, 0.109801]   │ 7.39497        │ 15223     │ 2   │
+│ 5     │ 102 │ 64.0 │ [0.0547304, 0.0565372] │ 1.75905        │ 5203      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.634  │ 0.180869  │
+│ 2   │ 3.98157 │ 0.0623415 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 3: requested [678033, 116496, 43858, 15379, 5238], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 3 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 148 │ 4.0  │ [9.80118, 3.18428]     │ 1719.68        │ 678033    │ 16  │
+│ 2     │ 124 │ 8.0  │ [0.463627, 0.411776]   │ 105.445        │ 116496    │ 8   │
+│ 3     │ 112 │ 16.0 │ [0.195672, 0.2236]     │ 29.0136        │ 43858     │ 4   │
+│ 4     │ 106 │ 32.0 │ [0.109737, 0.109655]   │ 7.34939        │ 15379     │ 2   │
+│ 5     │ 103 │ 64.0 │ [0.0548749, 0.0565865] │ 1.74182        │ 5238      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.6251 │ 0.169648  │
+│ 2   │ 3.9859  │ 0.0609719 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 4: requested [660958, 115633, 42824, 15175, 5158], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 4 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 164 │ 4.0  │ [9.76782, 3.2156]      │ 1758.17        │ 660958    │ 16  │
+│ 2     │ 132 │ 8.0  │ [0.455871, 0.414142]   │ 104.428        │ 115633    │ 8   │
+│ 3     │ 116 │ 16.0 │ [0.19502, 0.223392]    │ 28.3406        │ 42824     │ 4   │
+│ 4     │ 108 │ 32.0 │ [0.111969, 0.109798]   │ 7.50916        │ 15175     │ 2   │
+│ 5     │ 104 │ 64.0 │ [0.0556077, 0.0565447] │ 1.76801        │ 5158      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5863 │ 0.16345   │
+│ 2   │ 4.01948 │ 0.0587256 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 5: requested [671554, 115626, 42526, 15413, 5222], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 5 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 180 │ 4.0  │ [9.73565, 3.21714]     │ 1742.49        │ 671554    │ 16  │
+│ 2     │ 140 │ 8.0  │ [0.433314, 0.412825]   │ 106.03         │ 115626    │ 8   │
+│ 3     │ 120 │ 16.0 │ [0.193756, 0.223217]   │ 27.7259        │ 42526     │ 4   │
+│ 4     │ 110 │ 32.0 │ [0.114257, 0.1096]     │ 7.67223        │ 15413     │ 2   │
+│ 5     │ 105 │ 64.0 │ [0.0562663, 0.0564807] │ 1.77198        │ 5222      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5332 │ 0.156046  │
+│ 2   │ 4.01927 │ 0.0565483 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 6: requested [667675, 116352, 42003, 15558, 5220], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 6 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 196 │ 4.0  │ [9.75317, 3.2121]      │ 1792.46        │ 667675    │ 16  │
+│ 2     │ 148 │ 8.0  │ [0.427499, 0.411941]   │ 110.837        │ 116352    │ 8   │
+│ 3     │ 124 │ 16.0 │ [0.184688, 0.221882]   │ 28.3168        │ 42003     │ 4   │
+│ 4     │ 112 │ 32.0 │ [0.115726, 0.109824]   │ 7.60375        │ 15558     │ 2   │
+│ 5     │ 106 │ 64.0 │ [0.0558125, 0.0563989] │ 1.7675         │ 5220      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5369 │ 0.151902  │
+│ 2   │ 4.01215 │ 0.0537865 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 7: requested [685555, 120431, 42972, 15680, 5278], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 7 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 212 │ 4.0  │ [9.74725, 3.23055]     │ 1817.66        │ 685555    │ 16  │
+│ 2     │ 156 │ 8.0  │ [0.426029, 0.412988]   │ 111.395        │ 120431    │ 8   │
+│ 3     │ 128 │ 16.0 │ [0.189714, 0.222108]   │ 28.7936        │ 42972     │ 4   │
+│ 4     │ 114 │ 32.0 │ [0.116624, 0.110156]   │ 7.51843        │ 15680     │ 2   │
+│ 5     │ 107 │ 64.0 │ [0.0562737, 0.0563022] │ 1.75377        │ 5278      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5359 │ 0.147635  │
+│ 2   │ 4.03211 │ 0.0518247 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 8: requested [693399, 121261, 43522, 15658, 5280], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 8 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 228 │ 4.0  │ [9.74502, 3.21969]     │ 1801.81        │ 693399    │ 16  │
+│ 2     │ 164 │ 8.0  │ [0.418734, 0.413251]   │ 108.226        │ 121261    │ 8   │
+│ 3     │ 132 │ 16.0 │ [0.194355, 0.22138]    │ 28.9594        │ 43522     │ 4   │
+│ 4     │ 116 │ 32.0 │ [0.116902, 0.110403]   │ 7.45249        │ 15658     │ 2   │
+│ 5     │ 108 │ 64.0 │ [0.0566385, 0.0562058] │ 1.73815        │ 5280      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5316 │ 0.142125  │
+│ 2   │ 4.02092 │ 0.0494828 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 9: requested [686727, 118885, 43414, 15504, 5227], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 9 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 244 │ 4.0  │ [9.71528, 3.22556]     │ 1793.57        │ 686727    │ 16  │
+│ 2     │ 172 │ 8.0  │ [0.427036, 0.410123]   │ 104.721        │ 118885    │ 8   │
+│ 3     │ 136 │ 16.0 │ [0.197109, 0.222462]   │ 28.9371        │ 43414     │ 4   │
+│ 4     │ 118 │ 32.0 │ [0.116409, 0.110585]   │ 7.34362        │ 15504     │ 2   │
+│ 5     │ 109 │ 64.0 │ [0.0573216, 0.0560849] │ 1.73743        │ 5227      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬──────────┐
+│ QoI │ Mean    │ RMSE     │
+├─────┼─────────┼──────────┤
+│ 1   │ 10.5132 │ 0.137479 │
+│ 2   │ 4.02481 │ 0.048298 │
+└─────┴─────────┴──────────┘
+
+[ Info: MLMC 10: requested [681758, 116356, 43178, 15311, 5198], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 10 summary
+
+Level details
+┌───────┬─────┬──────┬───────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI             │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼───────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 260 │ 4.0  │ [9.75506, 3.24022]    │ 1857.07        │ 681758    │ 16  │
+│ 2     │ 180 │ 8.0  │ [0.42394, 0.409436]   │ 103.136        │ 116356    │ 8   │
+│ 3     │ 140 │ 16.0 │ [0.195786, 0.223569]  │ 28.2076        │ 43178     │ 4   │
+│ 4     │ 120 │ 32.0 │ [0.115684, 0.110917]  │ 7.23636        │ 15311     │ 2   │
+│ 5     │ 110 │ 64.0 │ [0.056839, 0.0558894] │ 1.74045        │ 5198      │ 1   │
+└───────┴─────┴──────┴───────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5473 │ 0.134634  │
+│ 2   │ 4.04003 │ 0.0465452 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 11: requested [697547, 116102, 42861, 15281, 5231], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 11 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 276 │ 4.0  │ [9.73661, 3.24023]     │ 1860.18        │ 697547    │ 16  │
+│ 2     │ 188 │ 8.0  │ [0.422283, 0.412834]   │ 102.678        │ 116102    │ 8   │
+│ 3     │ 144 │ 16.0 │ [0.200545, 0.222273]   │ 30.4741        │ 42861     │ 4   │
+│ 4     │ 122 │ 32.0 │ [0.11722, 0.111083]    │ 7.24488        │ 15281     │ 2   │
+│ 5     │ 111 │ 64.0 │ [0.0564752, 0.0557938] │ 1.73449        │ 5231      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5331 │ 0.130869  │
+│ 2   │ 4.04221 │ 0.0451254 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 12: requested [701720, 116435, 44782, 15368, 5248], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 12 summary
+
+Level details
+┌───────┬─────┬──────┬───────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI             │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼───────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 292 │ 4.0  │ [9.72264, 3.23978]    │ 1837.58        │ 701720    │ 16  │
+│ 2     │ 196 │ 8.0  │ [0.417766, 0.411587]  │ 102.285        │ 116435    │ 8   │
+│ 3     │ 148 │ 16.0 │ [0.196404, 0.221858]  │ 31.2016        │ 44782     │ 4   │
+│ 4     │ 124 │ 32.0 │ [0.116645, 0.111409]  │ 7.17238        │ 15368     │ 2   │
+│ 5     │ 112 │ 64.0 │ [0.056875, 0.0559976] │ 1.73476        │ 5248      │ 1   │
+└───────┴─────┴──────┴───────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5103 │ 0.126686  │
+│ 2   │ 4.04063 │ 0.0442071 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 13: requested [695739, 115922, 45201, 15251, 5235], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 13 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 308 │ 4.0  │ [9.71866, 3.24547]     │ 1807.56        │ 695739    │ 16  │
+│ 2     │ 204 │ 8.0  │ [0.413105, 0.412412]   │ 99.6227        │ 115922    │ 8   │
+│ 3     │ 152 │ 16.0 │ [0.19853, 0.221831]    │ 31.9159        │ 45201     │ 4   │
+│ 4     │ 126 │ 32.0 │ [0.116764, 0.111558]   │ 7.07078        │ 15251     │ 2   │
+│ 5     │ 113 │ 64.0 │ [0.0564011, 0.0560241] │ 1.72933        │ 5235      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5035 │ 0.122624  │
+│ 2   │ 4.0473  │ 0.0428641 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 14: requested [685984, 113723, 45445, 15050, 5194], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 14 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 324 │ 4.0  │ [9.73283, 3.24898]     │ 1798.62        │ 685984    │ 16  │
+│ 2     │ 212 │ 8.0  │ [0.409322, 0.409409]   │ 99.3662        │ 113723    │ 8   │
+│ 3     │ 156 │ 16.0 │ [0.200166, 0.220336]   │ 31.9521        │ 45445     │ 4   │
+│ 4     │ 128 │ 32.0 │ [0.118956, 0.111314]   │ 7.1415         │ 15050     │ 2   │
+│ 5     │ 114 │ 64.0 │ [0.0570262, 0.0560332] │ 1.75138        │ 5194      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬──────────┐
+│ QoI │ Mean    │ RMSE     │
+├─────┼─────────┼──────────┤
+│ 1   │ 10.5183 │ 0.119315 │
+│ 2   │ 4.04607 │ 0.041752 │
+└─────┴─────────┴──────────┘
+
+[ Info: MLMC 15: requested [683878, 113504, 45441, 15115, 5224], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 15 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 340 │ 4.0  │ [9.73321, 3.24343]     │ 1805.38        │ 683878    │ 16  │
+│ 2     │ 220 │ 8.0  │ [0.414801, 0.40899]    │ 99.6919        │ 113504    │ 8   │
+│ 3     │ 160 │ 16.0 │ [0.201524, 0.219062]   │ 31.9703        │ 45441     │ 4   │
+│ 4     │ 130 │ 32.0 │ [0.117263, 0.111223]   │ 7.11448        │ 15115     │ 2   │
+│ 5     │ 115 │ 64.0 │ [0.0565606, 0.0558941] │ 1.75274        │ 5224      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.5234 │ 0.116661  │
+│ 2   │ 4.0386  │ 0.0412416 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 16: requested [685943, 113814, 45503, 15102, 5231], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 16 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 356 │ 4.0  │ [9.69753, 3.23554]     │ 1817.37        │ 685943    │ 16  │
+│ 2     │ 228 │ 8.0  │ [0.406225, 0.409198]   │ 100.535        │ 113814    │ 8   │
+│ 3     │ 164 │ 16.0 │ [0.199418, 0.218992]   │ 31.7318        │ 45503     │ 4   │
+│ 4     │ 132 │ 32.0 │ [0.115686, 0.110877]   │ 7.10046        │ 15102     │ 2   │
+│ 5     │ 116 │ 64.0 │ [0.0571092, 0.0559878] │ 1.76466        │ 5231      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.476  │ 0.114454  │
+│ 2   │ 4.03059 │ 0.0404977 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 17: requested [689639, 114527, 45424, 15117, 5260], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 17 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 372 │ 4.0  │ [9.68197, 3.23017]     │ 1794.94        │ 689639    │ 16  │
+│ 2     │ 236 │ 8.0  │ [0.401382, 0.410743]   │ 99.3169        │ 114527    │ 8   │
+│ 3     │ 168 │ 16.0 │ [0.199611, 0.218913]   │ 31.3394        │ 45424     │ 4   │
+│ 4     │ 134 │ 32.0 │ [0.116615, 0.110897]   │ 7.16715        │ 15117     │ 2   │
+│ 5     │ 117 │ 64.0 │ [0.0574996, 0.0559755] │ 1.75531        │ 5260      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬──────────┐
+│ QoI │ Mean    │ RMSE     │
+├─────┼─────────┼──────────┤
+│ 1   │ 10.4571 │ 0.111678 │
+│ 2   │ 4.0267  │ 0.039171 │
+└─────┴─────────┴──────────┘
+
+[ Info: MLMC 18: requested [681975, 113259, 44914, 15111, 5218], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 18 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 388 │ 4.0  │ [9.67185, 3.2417]      │ 1753.22        │ 681975    │ 16  │
+│ 2     │ 244 │ 8.0  │ [0.399503, 0.411024]   │ 97.6921        │ 113259    │ 8   │
+│ 3     │ 172 │ 16.0 │ [0.201143, 0.218784]   │ 32.8732        │ 44914     │ 4   │
+│ 4     │ 136 │ 32.0 │ [0.115116, 0.110772]   │ 7.14043        │ 15111     │ 2   │
+│ 5     │ 118 │ 64.0 │ [0.0570426, 0.0560409] │ 1.74826        │ 5218      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.4447 │ 0.10827   │
+│ 2   │ 4.03832 │ 0.0385628 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 19: requested [670923, 111809, 45790, 15011, 5182], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 19 summary
+
+Level details
+┌───────┬─────┬──────┬────────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI              │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼────────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 404 │ 4.0  │ [9.64144, 3.22402]     │ 1749.59        │ 670923    │ 16  │
+│ 2     │ 252 │ 8.0  │ [0.399458, 0.411485]   │ 97.9842        │ 111809    │ 8   │
+│ 3     │ 176 │ 16.0 │ [0.199684, 0.218628]   │ 32.7188        │ 45790     │ 4   │
+│ 4     │ 138 │ 32.0 │ [0.115205, 0.110437]   │ 7.13856        │ 15011     │ 2   │
+│ 5     │ 119 │ 64.0 │ [0.0576144, 0.0560882] │ 1.77648        │ 5182      │ 1   │
+└───────┴─────┴──────┴────────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬───────────┐
+│ QoI │ Mean    │ RMSE      │
+├─────┼─────────┼───────────┤
+│ 1   │ 10.4134 │ 0.106155  │
+│ 2   │ 4.02065 │ 0.0376266 │
+└─────┴─────────┴───────────┘
+
+[ Info: MLMC 20: requested [670147, 111957, 45674, 15006, 5223], running [16, 8, 4, 2, 1] additional samples at levels 1:5
+
+MLMC Iteration 20 summary
+
+Level details
+┌───────┬─────┬──────┬───────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI             │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼───────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 420 │ 4.0  │ [9.62899, 3.21859]    │ 1750.5         │ 670147    │ 16  │
+│ 2     │ 260 │ 8.0  │ [0.398984, 0.412756]  │ 96.2403        │ 111957    │ 8   │
+│ 3     │ 180 │ 16.0 │ [0.197841, 0.217677]  │ 33.302         │ 45674     │ 4   │
+│ 4     │ 140 │ 32.0 │ [0.11381, 0.110033]   │ 7.12442        │ 15006     │ 2   │
+│ 5     │ 120 │ 64.0 │ [0.058122, 0.0561416] │ 1.79462        │ 5223      │ 1   │
+└───────┴─────┴──────┴───────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬──────────┐
+│ QoI │ Mean    │ RMSE     │
+├─────┼─────────┼──────────┤
+│ 1   │ 10.3977 │ 0.104158 │
+│ 2   │ 4.0152  │ 0.03675  │
+└─────┴─────────┴──────────┘
+
+
+MLMC Final summary
+
+Level details
+┌───────┬─────┬──────┬───────────────────────┬────────────────┬───────────┬─────┐
+│ Level │ N   │ Cost │ Level QoI             │ Level variance │ Requested │ Ran │
+├───────┼─────┼──────┼───────────────────────┼────────────────┼───────────┼─────┤
+│ 1     │ 420 │ 4.0  │ [9.62899, 3.21859]    │ 1750.5         │ 0         │ 0   │
+│ 2     │ 260 │ 8.0  │ [0.398984, 0.412756]  │ 96.2403        │ 0         │ 0   │
+│ 3     │ 180 │ 16.0 │ [0.197841, 0.217677]  │ 33.302         │ 0         │ 0   │
+│ 4     │ 140 │ 32.0 │ [0.11381, 0.110033]   │ 7.12442        │ 0         │ 0   │
+│ 5     │ 120 │ 64.0 │ [0.058122, 0.0561416] │ 1.79462        │ 0         │ 0   │
+└───────┴─────┴──────┴───────────────────────┴────────────────┴───────────┴─────┘
+QoI estimate ± RMSE
+┌─────┬─────────┬──────────┐
+│ QoI │ Mean    │ RMSE     │
+├─────┼─────────┼──────────┤
+│ 1   │ 10.3977 │ 0.104158 │
+│ 2   │ 4.0152  │ 0.03675  │
+└─────┴─────────┴──────────┘
+
+Completed iterations: 20, converged: false
+MLMCResult: 5 levels, not converged after 20 iterations, tolerance 0.1, 1120 stored samples
+┌───────┬─────────┬─────────┬─────────────┬──────────┐
+│ Level │ Name    │ Samples │ Cost/sample │ Variance │
+├───────┼─────────┼─────────┼─────────────┼──────────┤
+│ 1     │ level 1 │ 420     │ 4.0         │ 1751.0   │
+│ 2     │ level 2 │ 260     │ 8.0         │ 96.24    │
+│ 3     │ level 3 │ 180     │ 16.0        │ 33.3     │
+│ 4     │ level 4 │ 140     │ 32.0        │ 7.124    │
+│ 5     │ level 5 │ 120     │ 64.0        │ 1.795    │
+└───────┴─────────┴─────────┴─────────────┴──────────┘
+Cost: total 18800.0 = warm start 0.0 + new 18800.0
+┌─────┬──────────┬────────┐
+│ QoI │ Estimate │ RMSE   │
+├─────┼──────────┼────────┤
+│ 1   │ 10.3977  │ 0.104  │
+│ 2   │ 4.0152   │ 0.0367 │
+└─────┴──────────┴────────┘
+Adaptive MLMC: distance = 10.398, max height = 4.015
+Final sample counts: [420, 260, 180, 140, 120]</code></pre></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../../">« Home</a><a class="docs-footer-nextpage" href="../sample_storage/">Sample Storage &amp; NetCDF »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Monday 21 December 2026 20:35">Monday 21 December 2026</span>. Using Julia version 1.13.5.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
