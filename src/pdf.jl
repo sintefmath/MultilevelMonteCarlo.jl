@@ -116,12 +116,12 @@ end
 #= ── Maximum Entropy PDF estimation ─────────────────────────────────────── =#
 
 """
-    _legendre_polynomials(x, R)
+    legendre_polynomials(x, R)
 
 Evaluate orthonormal Legendre polynomials ``P_0(x), …, P_R(x)`` on ``[-1,1]``
 via the three-term recurrence.  Returns a vector of length `R+1`.
 """
-function _legendre_polynomials(x::Real, R::Int)
+function legendre_polynomials(x::Real, R::Int)
     P = zeros(typeof(float(x)), R + 1)
     # P_0 (orthonormal on [-1,1]: ∫ P_0² dx = 1  ⟹  P_0 = 1/√2)
     P[1] = 1.0 / sqrt(2.0)
@@ -210,7 +210,7 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
     for k in 0:R
         # Level 1
         fine1 = @view samples.fine[1][j, :]
-        α[k + 1] = sum(_legendre_polynomials(to_ref(v), R)[k + 1] for v in fine1) / length(fine1)
+        α[k + 1] = sum(legendre_polynomials(to_ref(v), R)[k + 1] for v in fine1) / length(fine1)
 
         # Levels 2…L corrections
         for lvl in 2:samples.n_levels
@@ -218,8 +218,8 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
             coarse_l = @view samples.coarse[lvl][j, :]
             ns = length(fine_l)
             corr = sum(
-                _legendre_polynomials(to_ref(fine_l[s]), R)[k + 1] -
-                _legendre_polynomials(to_ref(coarse_l[s]), R)[k + 1]
+                legendre_polynomials(to_ref(fine_l[s]), R)[k + 1] -
+                legendre_polynomials(to_ref(coarse_l[s]), R)[k + 1]
                 for s in 1:ns
             ) / ns
             α[k + 1] += corr
@@ -230,12 +230,12 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
     # We seek λ such that ∫ P_k(x) exp(Σ λ_j P_j(x)) dx = α_k for k=0..R
     # on [-1,1].  The PDF in original coords is (2/(b-a)) * exp(Σ λ_k P_k(t(u))).
 
-    function _moments_from_lambda(λ)
+    function moments_from_lambda(λ)
         # Compute ∫ P_k(x) exp(Σ λ_j P_j(x)) dx for k=0..R on [-1,1]
         μ = zeros(eltype(λ), R + 1)
         for k in 0:R
             val, _ = quadgk(-1.0, 1.0; rtol=1e-10) do x
-                P = _legendre_polynomials(x, R)
+                P = legendre_polynomials(x, R)
                 P[k + 1] * exp(dot(λ, P))
             end
             μ[k + 1] = val
@@ -243,19 +243,19 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
         return μ
     end
 
-    function _residual(λ)
-        return _moments_from_lambda(λ) .- α
+    function residual(λ)
+        return moments_from_lambda(λ) .- α
     end
 
     # Initial guess: uniform distribution on [-1,1] → ρ = 1/2 → λ_0 = ln(1/2), rest 0
     λ = zeros(Float64, R + 1)
-    λ[1] = log(0.5) / _legendre_polynomials(0.0, R)[1]  # so that exp(λ_0 P_0) ≈ 1/2
+    λ[1] = log(0.5) / legendre_polynomials(0.0, R)[1]  # so that exp(λ_0 P_0) ≈ 1/2
 
     best_λ = copy(λ)
     best_res = Inf
 
     for iter in 1:maxiter
-        res = _residual(λ)
+        res = residual(λ)
         res_norm = norm(res)
 
         if res_norm < best_res
@@ -267,7 +267,7 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
             break
         end
 
-        J = ForwardDiff.jacobian(_residual, λ)
+        J = ForwardDiff.jacobian(residual, λ)
         try
             δ = J \ res
             λ .-= δ
@@ -287,7 +287,7 @@ function estimate_pdf_maxent(samples::MLMCSamples, qoi_index::Int;
         if x < -1.0 || x > 1.0
             return 0.0
         end
-        P = _legendre_polynomials(x, R)
+        P = legendre_polynomials(x, R)
         return (2.0 / (b - a)) * exp(dot(λ, P))
     end
 
@@ -478,9 +478,9 @@ end
 
 #= ── 2-D Maximum Entropy PDF/CDF ───────────────────────────────────────── =#
 
-function _tensor_legendre_2d(x, y, R::Int)
-    Px = _legendre_polynomials(x, R)
-    Py = _legendre_polynomials(y, R)
+function tensor_legendre_2d(x, y, R::Int)
+    Px = legendre_polynomials(x, R)
+    Py = legendre_polynomials(y, R)
     return Px * Py'     # (R+1) × (R+1) outer product
 end
 
@@ -557,16 +557,16 @@ function estimate_pdf_maxent_2d(
         for i in 1:Nl
             f1 = to_ref1(samples.fine[lvl][j1, i])
             f2 = to_ref2(samples.fine[lvl][j2, i])
-            Pxf = _legendre_polynomials(f1, R)
-            Pyf = _legendre_polynomials(f2, R)
+            Pxf = legendre_polynomials(f1, R)
+            Pyf = legendre_polynomials(f2, R)
             Tf = kron(Pyf, Pxf)
             if lvl == 1
                 α_vec .+= Tf ./ Nl
             else
                 c1 = to_ref1(samples.coarse[lvl][j1, i])
                 c2 = to_ref2(samples.coarse[lvl][j2, i])
-                Pxc = _legendre_polynomials(c1, R)
-                Pyc = _legendre_polynomials(c2, R)
+                Pxc = legendre_polynomials(c1, R)
+                Pyc = legendre_polynomials(c2, R)
                 Tc = kron(Pyc, Pxc)
                 α_vec .+= (Tf .- Tc) ./ Nl
             end
@@ -575,12 +575,12 @@ function estimate_pdf_maxent_2d(
 
     # --- Newton solver ---
     # Compute ALL moments in a single 2D quadrature pass (vector-valued integrand)
-    function _moments_from_lambda(λ_vec)
+    function moments_from_lambda(λ_vec)
         any(isnan, λ_vec) && return fill(NaN, N_params)
         μ_vec, _ = quadgk(-1.0, 1.0; rtol=1e-8) do y
-            Py = _legendre_polynomials(y, R)
+            Py = legendre_polynomials(y, R)
             inner, _ = quadgk(-1.0, 1.0; rtol=1e-8) do x
-                Px = _legendre_polynomials(x, R)
+                Px = legendre_polynomials(x, R)
                 T_vec = kron(Py, Px)   # vec(Px * Py') in column-major order
                 logval = dot(T_vec, λ_vec)
                 exp_val = isfinite(logval) ? exp(clamp(logval, -50.0, 50.0)) : 0.0
@@ -591,14 +591,14 @@ function estimate_pdf_maxent_2d(
         return μ_vec
     end
 
-    function _residual(λ_vec)
-        return _moments_from_lambda(λ_vec) .- α_vec
+    function residual(λ_vec)
+        return moments_from_lambda(λ_vec) .- α_vec
     end
 
     # Initial guess: uniform on [-1,1]² → density = 1/4
     λ_vec = zeros(Float64, N_params)
     # P_0(x)P_0(y) = 1/√2 · 1/√2 = 1/2, so exp(λ₀₀ · 1/2) = 1/4 → λ₀₀ = 2ln(1/4)
-    P00 = _legendre_polynomials(0.0, R)[1]^2
+    P00 = legendre_polynomials(0.0, R)[1]^2
     λ_vec[1] = log(0.25) / P00
 
     best_λ = copy(λ_vec)
@@ -606,7 +606,7 @@ function estimate_pdf_maxent_2d(
 
     for iter in 1:maxiter
         res = try
-            _residual(λ_vec)
+            residual(λ_vec)
         catch
             λ_vec .= best_λ
             break
@@ -624,7 +624,7 @@ function estimate_pdf_maxent_2d(
         end
 
         J = try
-            ForwardDiff.jacobian(_residual, λ_vec)
+            ForwardDiff.jacobian(residual, λ_vec)
         catch
             λ_vec .= best_λ
             break
@@ -654,8 +654,8 @@ function estimate_pdf_maxent_2d(
         if ξ1 < -1.0 || ξ1 > 1.0 || ξ2 < -1.0 || ξ2 > 1.0
             return 0.0
         end
-        Px = _legendre_polynomials(ξ1, R)
-        Py = _legendre_polynomials(ξ2, R)
+        Px = legendre_polynomials(ξ1, R)
+        Py = legendre_polynomials(ξ2, R)
         T_vec = kron(Py, Px)
         return scale * exp(clamp(dot(T_vec, λ_vec), -500.0, 500.0))
     end

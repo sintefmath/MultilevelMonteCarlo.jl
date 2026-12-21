@@ -216,29 +216,30 @@ mlmc_result = mlmc_estimate(
 println("MLMC estimates: distance = ", mlmc_result[1], ", max height = ", mlmc_result[2])
 
 # Adaptive MLMC estimation
-mlmc_adaptive_result, adaptive_counts = mlmc_estimate_adaptive(
+adaptive = mlmc_estimate_adaptive(
     levels,
     qoi_functions,
-    () -> rand(parameters_uncertain),
-    cost_per_level,
-    tolerance;
+    () -> rand(parameters_uncertain);
+    cost_per_level = cost_per_level,
+    tolerance = tolerance,
     initial_samples = 100,
 )
+mlmc_adaptive_result, adaptive_counts = adaptive.estimates, adaptive.samples
 println("Adaptive MLMC estimates: distance = ", mlmc_adaptive_result[1],
         ", max height = ", mlmc_adaptive_result[2],
         " (samples: ", adaptive_counts, ")")
 
 # Adaptive with custom variance_qoi (allocate based on distance only)
-mlmc_adaptive_dist, _ = mlmc_estimate_adaptive(
+mlmc_adaptive_dist = mlmc_estimate_adaptive(
     levels,
     qoi_functions,
-    () -> rand(parameters_uncertain),
-    cost_per_level,
-    tolerance;
+    () -> rand(parameters_uncertain);
+    cost_per_level = cost_per_level,
+    tolerance = tolerance,
     variance_qoi = output -> maximum(output[2])^2,
     initial_samples = 100,
 )
-println("Adaptive MLMC (distance-based allocation): distance = ", mlmc_adaptive_dist[1])
+println("Adaptive MLMC (distance-based allocation): distance = ", mlmc_adaptive_dist.estimates[1])
 
 # Single-level sanity check (should reduce to plain MC)
 single_level_result = mlmc_estimate(

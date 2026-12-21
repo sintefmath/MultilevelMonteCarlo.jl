@@ -45,7 +45,7 @@ function wilks_mvn_app(; n_levels::Integer = 3)
     Σ0 = truth_covariance(d; rho = 0.6, sigma2 = 1.0)
 
     # Levels add geometrically decreasing isotropic noise; finest is exact.
-    σs = _geomspace(0.3, 0.03, n_levels - 1)
+    σs = geomspace(0.3, 0.03, n_levels - 1)
     levels = Function[(params -> params .+ σ .* randn(d)) for σ in σs]
     push!(levels, params -> Float64.(params))
     qoi_functions = Function[x -> x[1], x -> x[2]]
@@ -112,7 +112,7 @@ function projectile_wind_app(; seed::Int = 123, n_levels::Integer = 3)
     cov_fn = CovarianceFunction(1, GaussianRandomFields.Exponential(1.5))
     grf_wind = GaussianRandomField(cov_fn, GaussianRandomFields.Cholesky(), t_wind)
 
-    function _wind_at(vals, t)
+    function wind_at(vals, t)
         t <= t_wind[1]   && return vals[1]
         t >= t_wind[end] && return vals[end]
         idx = searchsortedlast(t_wind, t)
@@ -129,8 +129,8 @@ function projectile_wind_app(; seed::Int = 123, n_levels::Integer = 3)
             t = 0.0
             x_prev, y_prev, z_prev = x, y, z
             while true
-                ax = _wind_at(wx, t)
-                ay = _wind_at(wy, t)
+                ax = wind_at(wx, t)
+                ay = wind_at(wy, t)
                 x_prev, y_prev, z_prev = x, y, z
                 vx += ax * dt; vy += ay * dt; vz -= g_acc * dt
                 x  += vx * dt; y  += vy * dt; z  += vz * dt
@@ -149,7 +149,7 @@ function projectile_wind_app(; seed::Int = 123, n_levels::Integer = 3)
         return simulate
     end
 
-    dts = _geomspace(0.1, 0.004, n_levels)
+    dts = geomspace(0.1, 0.004, n_levels)
     levels = Function[make_level(dt) for dt in dts]
     qoi_functions = Function[r -> r[1], r -> r[2]]
 
