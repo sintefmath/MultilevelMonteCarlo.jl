@@ -45,7 +45,7 @@ cov_fn  = CovarianceFunction(1, Exponential(1.5))        # length-scale 1.5 s
 grf_wind = GaussianRandomField(cov_fn, Cholesky(), t_wind)
 
 # Linear interpolation helper
-function _wind_at(vals, t)
+function wind_at(vals, t)
     t <= t_wind[1]   && return vals[1]
     t >= t_wind[end]  && return vals[end]
     idx = searchsortedlast(t_wind, t)
@@ -81,8 +81,8 @@ function make_level(dt)
 
         x_prev, y_prev, z_prev = x, y, z
         while true
-            ax = _wind_at(wx, t)
-            ay = _wind_at(wy, t)
+            ax = wind_at(wx, t)
+            ay = wind_at(wy, t)
 
             x_prev, y_prev, z_prev = x, y, z
             vx += ax * dt;  vy += ay * dt;  vz -= g_acc * dt
@@ -125,8 +125,8 @@ for _ in 1:10
     dt = 0.004;  t = 0.0
     push!(traj_x, x); push!(traj_y, y); push!(traj_z, z)
     while z >= 0.0 && t < T_max
-        vx += _wind_at(wx, t) * dt
-        vy += _wind_at(wy, t) * dt
+        vx += wind_at(wx, t) * dt
+        vy += wind_at(wy, t) * dt
         vz -= g_acc * dt
         x  += vx * dt;  y += vy * dt;  z += vz * dt
         t  += dt

@@ -1,6 +1,15 @@
 import PrettyTables
 
 """
+    flush_output()
+
+Flush `stdout` and `stderr`. Julia buffers both when they go to a file, so
+progress printed by a long run redirected to a log shows up only at the end
+unless it is flushed.
+"""
+flush_output() = (flush(stdout); flush(stderr); nothing)
+
+"""
     mlmc_print_iteration_start(label, requested, capped)
 
 Print a short message describing how many new samples were requested by the
@@ -15,6 +24,7 @@ function mlmc_print_iteration_start(
     req = max.(requested, 0)
     plan = max.(capped, 0)
     @info "MLMC $(label): requested $(req), running $(plan) additional samples at levels $(1:length(plan))"
+    flush_output()
 end
 
 """
@@ -44,7 +54,8 @@ function mlmc_print_iteration_summary(
     accs,
     n_qois::Integer,
     requested::AbstractVector{<:Integer},
-    capped::AbstractVector{<:Integer},
+    capped::AbstractVector{<:Integer};
+    rmse = nothing,
 )
     req = max.(requested, 0)
     planned = max.(capped, 0)
@@ -78,7 +89,7 @@ function mlmc_print_iteration_summary(
     for j in 1:n_qois
         mean_j = sum(get_mean(accs[lvl][j]) for lvl in 1:n_levels)
         variance_j = sum(get_variance(accs[lvl][j]) / max(current_counts[lvl], 1) for lvl in 1:n_levels)
-        rmse_j = sqrt(max(variance_j, 0.0))
+        rmse_j = isnothing(rmse) ? sqrt(max(variance_j, 0.0)) : rmse[j]
         qoi_summary[j, 1] = j
         qoi_summary[j, 2] = mean_j
         qoi_summary[j, 3] = rmse_j
@@ -94,6 +105,7 @@ function mlmc_print_iteration_summary(
         fit_table_in_display_vertically = false,
     )
     println()
+    flush_output()
 end
 
 """

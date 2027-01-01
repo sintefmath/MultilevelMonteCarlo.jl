@@ -72,7 +72,7 @@ function scaled_samples_per_level(baseline::AbstractVector{<:Integer},
     if n_levels == length(baseline)
         v = baseline
     else
-        v = _geomspace(baseline[1], baseline[end], n_levels)
+        v = geomspace(baseline[1], baseline[end], n_levels)
     end
     return [max(1, round(Int, scale * x)) for x in v]
 end

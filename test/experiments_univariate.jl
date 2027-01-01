@@ -23,11 +23,11 @@ const UNIVARIATE_OBS_VARIANTS = (:matched, :under, :over, :bias)
 const UNIVARIATE_METHODS      = (:singlelevel, :gregory, :kde_cdf, :maxent_cdf)
 
 """
-    _geomspace(a, b, n)
+    geomspace(a, b, n)
 
 Geometrically spaced vector of length `n` from `a` to `b`.
 """
-function _geomspace(a::Real, b::Real, n::Integer)
+function geomspace(a::Real, b::Real, n::Integer)
     n == 1 && return [float(a)]
     return [a * (b / a)^((i - 1) / (n - 1)) for i in 1:n]
 end
@@ -41,7 +41,7 @@ Baseline univariate app: Normal(0, 1) with three MLMC levels.
 """
 function normal_univariate_app(; n_levels::Integer = 3)
     @assert n_levels >= 2
-    σs = _geomspace(0.2, 0.02, n_levels - 1)
+    σs = geomspace(0.2, 0.02, n_levels - 1)
     levels = Function[(p -> p + σ * randn()) for σ in σs]
     push!(levels, params -> Float64(params))
 
@@ -96,7 +96,7 @@ function projectile_univariate_app(; n_levels::Integer = 3)
         return x
     end
 
-    dts = _geomspace(0.1, 0.004, n_levels)
+    dts = geomspace(0.1, 0.004, n_levels)
     levels = Function[v0 -> simulate(v0; dt = dt) for dt in dts]
     qoi_function = identity
 
